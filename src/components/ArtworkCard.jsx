@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useCart } from '../context/CartContext';
+import { formatDiscountDisplay } from '../utils/pricingUtils';
 
 const ArtworkCard = ({ artwork, onClick }) => {
   const { addToCart } = useCart();
@@ -79,7 +80,7 @@ const ArtworkCard = ({ artwork, onClick }) => {
               <>
                 <span className="original-price">₹{artwork.basePrice}</span>
                 <span className="price">₹{artwork.price}</span>
-                <span className="discount-badge">{artwork.discountPercent}% OFF</span>
+                <span className="discount-badge">{formatDiscountDisplay(artwork.discountPercent)}% OFF</span>
               </>
             ) : (
               <span className="price">₹{artwork.price}</span>

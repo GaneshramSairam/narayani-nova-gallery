@@ -1,8 +1,9 @@
 import { initializeApp } from "firebase/app";
 import { getDatabase } from "firebase/database";
 import { getStorage } from "firebase/storage";
+import { isLocalIsolatedMode } from "./utils/envConfig.js";
 
-const firebaseConfig = {
+export const firebaseConfig = {
     apiKey: "AIzaSyABoefxLx7GO2KQLOt_1761-xmj6p44Rzo",
     authDomain: "nova-gallery.firebaseapp.com",
     projectId: "nova-gallery",
@@ -12,6 +13,14 @@ const firebaseConfig = {
     databaseURL: "https://nova-gallery-default-rtdb.asia-southeast1.firebasedatabase.app"
 };
 
-const app = initializeApp(firebaseConfig);
-export const db = getDatabase(app);
-export const storage = getStorage(app);
+let app = null;
+let db = null;
+let storage = null;
+
+if (!isLocalIsolatedMode()) {
+    app = initializeApp(firebaseConfig);
+    db = getDatabase(app);
+    storage = getStorage(app);
+}
+
+export { db, storage };

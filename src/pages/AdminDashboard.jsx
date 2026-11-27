@@ -1,20 +1,21 @@
 import React, { useState, useEffect } from 'react';
 import { useAdmin } from '../context/AdminContext';
-import { storage } from '../firebase';
-import { ref as storageRef, uploadBytes, getDownloadURL } from "firebase/storage";
 import { useNavigate } from 'react-router-dom';
 import { generateInvoice } from '../utils/generateInvoice';
-import { INDIAN_STATES_AND_UTS, normalizeIndianState, INITIAL_DELIVERY_SETTINGS, validateDeliverySettings } from '../utils/deliveryUtils';
-import { STORES, STORE_CONFIG, resolveProductStore } from '../utils/storeConstants';
-import { compressImage } from '../utils/compressImage';
 import { DEFAULT_STORE_WATERMARKS, validateWatermarkImage } from '../utils/watermarkConstants';
 import watermarkJewelsDefault from '../assets/watermark_jewels.svg';
 import watermarkDrapesDefault from '../assets/watermark_drapes.svg';
+import ProductWorkspace from '../components/admin/ProductWorkspace';
+import ShippingSettingsPanel from '../components/admin/ShippingSettingsPanel';
+import '../components/admin/adminWorkspace.css';
+import { isLocalIsolatedMode } from '../utils/envConfig';
+import { seedSyntheticProducts, resetLocalSyntheticDb } from '../services/localDevBackend';
 
 const AdminDashboard = () => {
     const {
-        products, addProduct, updateProduct, deleteProduct,
-        orders, verifyOrder,
+        products, productsLoading, productsError, reloadProducts,
+        addProduct, updateProduct, inlineUpdateProductPrice, deleteProduct,
+        orders, verifyOrder, updateOrderQuote,
         qrCode, updateQrCode,
         activityLogs,
         adminUser, updateAdminCredentials,
@@ -26,7 +27,7 @@ const AdminDashboard = () => {
         contactSettings, updateContactSettings,
         promotions, addPromotion, updatePromotion, deletePromotion, togglePromotionActive,
         promoSettings, updatePromoSettings,
-        deliverySettings, updateDeliverySettings, bulkUpdateProductsStore,
+        deliverySettings, updateDeliverySettings,
         storeWatermarks, updateStoreWatermarks
     } = useAdmin();
 
@@ -43,66 +44,9 @@ const AdminDashboard = () => {
     const [editingPromoId, setEditingPromoId] = useState(null);
     const [promoMsg, setPromoMsg] = useState('');
 
-    // Product Form State
-    const [isEditing, setIsEditing] = useState(false);
-    const [currentProduct, setCurrentProduct] = useState(null);
-    const [productForm, setProductForm] = useState({
-        title: '',
-        artist: '',
-        basePrice: '',
-        discountPercent: '',
-        price: '',
-        category: 'Cyberpunk',
-        description: '',
-        imageUrl: '',
-        categoryId: 'cat1', // Default category ID if needed
-        isNewArrival: false,
-        keywords: '',
-        stock: 1,
-        images: []
-    });
-    const [uploading, setUploading] = useState(false);
-    const [uploadProgress, setUploadProgress] = useState('');
-
-    // Delivery Charges State
-    const [localDeliverySettings, setLocalDeliverySettings] = useState(deliverySettings || INITIAL_DELIVERY_SETTINGS);
-    const [deliverySearch, setDeliverySearch] = useState('');
-    const [deliverySavedMsg, setDeliverySavedMsg] = useState('');
-    const [deliveryError, setDeliveryError] = useState('');
-
-    useEffect(() => {
-        if (deliverySettings) {
-            setLocalDeliverySettings(deliverySettings);
-        }
-    }, [deliverySettings]);
-
-    const handleSaveDeliverySettings = (e) => {
-        e.preventDefault();
-        setDeliveryError('');
-        const validation = validateDeliverySettings(localDeliverySettings);
-        if (!validation.isValid) {
-            setDeliveryError(validation.error);
-            return;
-        }
-        try {
-            updateDeliverySettings(localDeliverySettings);
-            setDeliverySavedMsg('Delivery charges and quantity settings updated successfully!');
-            setTimeout(() => setDeliverySavedMsg(''), 4000);
-        } catch (err) {
-            setDeliveryError(err.message || 'Failed to update delivery settings.');
-        }
-    };
-
-    const handleStateRateChange = (stateName, value) => {
-        setLocalDeliverySettings(prev => ({
-            ...prev,
-            stateRates: {
-                ...(prev?.stateRates || {}),
-                [stateName]: value === '' ? '' : Math.max(0, parseFloat(value) || 0)
-            }
-        }));
-    };
-
+    // Quote draft state per order ID
+    const [quoteDrafts, setQuoteDrafts] = useState({});
+    const [quoteBusyId, setQuoteBusyId] = useState(null);
 
     // Watermark Settings State
     const [localWatermarks, setLocalWatermarks] = useState(storeWatermarks || DEFAULT_STORE_WATERMARKS);
@@ -164,11 +108,7 @@ const AdminDashboard = () => {
         setTimeout(() => setWatermarkMsg(''), 3000);
     };
 
-    // Product Filter & Bulk Assignment State
-    const [productStoreFilter, setProductStoreFilter] = useState('all');
-    const [productAdminSearch, setProductAdminSearch] = useState('');
-    const [selectedProductIds, setSelectedProductIds] = useState([]);
-    const [newCategoryStore, setNewCategoryStore] = useState('jewels');
+    // Category State above replaces unused filters
 
     // Account Form State
     const [accountForm, setAccountForm] = useState({
@@ -214,148 +154,7 @@ const AdminDashboard = () => {
         navigate('/admin');
     };
 
-    // --- Product Handlers ---
-    const handleProductSubmit = (e) => {
-        e.preventDefault();
-        if (!productForm.title || !productForm.basePrice || !productForm.category) return;
-
-        const basePrice = parseFloat(productForm.basePrice);
-        const discountPercent = parseFloat(productForm.discountPercent) || 0;
-        const finalPrice = Math.round(basePrice * (1 - discountPercent / 100));
-
-        // Ensure images array is populated
-        const images = productForm.images && productForm.images.length > 0
-            ? productForm.images
-            : (productForm.imageUrl ? [productForm.imageUrl] : []);
-
-        const productData = {
-            ...productForm,
-            isNewArrival: productForm.isNewArrival,
-            basePrice: basePrice,
-            discountPercent: discountPercent,
-            price: finalPrice,
-            images: images,
-            imageUrl: images[0] || '', // Main image is the first one
-            id: isEditing && currentProduct ? currentProduct.id : Date.now().toString(),
-            createdAt: isEditing && currentProduct ? (currentProduct.createdAt || new Date().toISOString()) : new Date().toISOString()
-        };
-
-        if (isEditing && currentProduct) {
-            updateProduct(currentProduct.id, productData);
-        } else {
-            addProduct(productData);
-        }
-        resetForm();
-    };
-
-    const startEdit = (product) => {
-        setIsEditing(true);
-        setCurrentProduct(product);
-        setProductForm({
-            ...product,
-            basePrice: product.basePrice || product.price,
-            discountPercent: product.discountPercent || 0,
-            images: product.images || (product.imageUrl ? [product.imageUrl] : []),
-            isNewArrival: product.isNewArrival || false
-        });
-    };
-
-    const resetForm = () => {
-        setIsEditing(false);
-        setCurrentProduct(null);
-        setProductForm({
-            title: '',
-            artist: '',
-            basePrice: '',
-            discountPercent: '',
-            price: '',
-            category: 'Cyberpunk',
-            isNewArrival: false,
-            description: '',
-            imageUrl: '',
-            images: []
-        });
-    };
-
-
-    const handleImageUpload = async (e) => {
-        const files = Array.from(e.target.files);
-        if (files.length === 0) return;
-
-        setUploading(true);
-        const uploadedUrls = [];
-
-        try {
-            for (let i = 0; i < files.length; i++) {
-                const file = files[i];
-                let fileToUpload = file;
-
-                // Show explicit status
-                setUploadProgress(`Processing ${i + 1}/${files.length}: Compressing...`);
-                console.log(`[Upload ${i + 1}] Starting processing for ${file.name}`);
-
-                // 1. Compress with Timeout
-                try {
-                    if (file.type.startsWith('image/') && file.size > 500 * 1024) {
-                        // Create a race between compression and a 3-second timeout
-                        const compressionPromise = compressImage(file);
-                        const timeoutPromise = new Promise((_, reject) =>
-                            setTimeout(() => reject(new Error("Timeout")), 3000)
-                        );
-
-                        try {
-                            const compressedBlob = await Promise.race([compressionPromise, timeoutPromise]);
-                            fileToUpload = new File([compressedBlob], file.name.replace(/\.[^/.]+$/, "") + ".jpg", { type: 'image/jpeg' });
-                            console.log(`[Upload ${i + 1}] Compression successful.`);
-                        } catch (timeoutErr) {
-                            console.warn(`[Upload ${i + 1}] Compression timed out or failed. Uploading original.`, timeoutErr);
-                        }
-                    }
-                } catch (err) {
-                    console.warn(`[Upload ${i + 1}] Compression skipped:`, err);
-                }
-
-                // 2. Upload
-                setUploadProgress(`Processing ${i + 1}/${files.length}: Uploading...`);
-                console.log(`[Upload ${i + 1}] uploading to Firebase...`);
-
-                const fileRef = storageRef(storage, `products/${Date.now()}-${Math.random().toString(36).substr(2, 9)}.jpg`);
-                await uploadBytes(fileRef, fileToUpload);
-                const url = await getDownloadURL(fileRef);
-                uploadedUrls.push(url);
-
-                console.log(`[Upload ${i + 1}] Finished. URL:`, url);
-            }
-
-            setProductForm(prev => {
-                const newImages = [...(prev.images || []), ...uploadedUrls];
-                return {
-                    ...prev,
-                    images: newImages,
-                    imageUrl: prev.imageUrl || newImages[0]
-                };
-            });
-
-        } catch (error) {
-            console.error("Critical Error uploading images:", error);
-            alert("Upload failed. Please try again or use smaller images.");
-        } finally {
-            setUploading(false);
-            setUploadProgress('');
-            e.target.value = null;
-        }
-    };
-
-    const removeImage = (index) => {
-        setProductForm(prev => {
-            const newImages = prev.images.filter((_, i) => i !== index);
-            return {
-                ...prev,
-                images: newImages,
-                imageUrl: newImages.length > 0 ? newImages[0] : ''
-            };
-        });
-    };
+    // Product handlers moved to ProductWorkspace, ProductEditor, and ProductImageManager
 
     // --- QR Handlers ---
     const handleQrUpload = (e) => {
@@ -379,6 +178,7 @@ const AdminDashboard = () => {
     };
 
     // --- Category Handlers ---
+    const [newCategoryStore] = useState('jewels');
     const handleAddCategory = (e) => {
         e.preventDefault();
         if (newCategory.trim()) {
@@ -529,7 +329,27 @@ const AdminDashboard = () => {
         <div className="dashboard-container">
             <header className="dashboard-header">
                 <h1>Super Admin Dashboard</h1>
-                <button onClick={handleLogout} className="logout-btn">Logout</button>
+                <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+                    {isLocalIsolatedMode() && (
+                        <>
+                            <button
+                                type="button"
+                                className="secondary-btn"
+                                onClick={() => seedSyntheticProducts(500)}
+                            >
+                                Seed 500 Synthetic Products
+                            </button>
+                            <button
+                                type="button"
+                                className="secondary-btn"
+                                onClick={() => resetLocalSyntheticDb()}
+                            >
+                                Reset Local DB
+                            </button>
+                        </>
+                    )}
+                    <button onClick={handleLogout} className="logout-btn">Logout</button>
+                </div>
             </header>
 
             <div className="dashboard-content">
@@ -592,183 +412,17 @@ const AdminDashboard = () => {
 
                 <main className="main-panel">
                     {activeTab === 'products' && (
-                        <div className="products-section">
-                            <h2>{isEditing ? 'Edit Product' : 'Add New Product'}</h2>
-                            <form onSubmit={handleProductSubmit} className="product-form">
-                                <div className="form-row">
-                                    <input
-                                        placeholder="Product Name"
-                                        value={productForm.title}
-                                        onChange={e => setProductForm({ ...productForm, title: e.target.value })}
-                                        required
-                                    />
-                                    <input
-                                        placeholder="Base Price (₹)"
-                                        type="number"
-                                        value={productForm.basePrice || ''}
-                                        onChange={e => setProductForm({ ...productForm, basePrice: e.target.value })}
-                                        required
-                                    />
-                                    <input
-                                        placeholder="Discount (%)"
-                                        type="number"
-                                        min="0"
-                                        max="100"
-                                        value={productForm.discountPercent || ''}
-                                        onChange={e => setProductForm({ ...productForm, discountPercent: e.target.value })}
-                                    />
-                                    <div className="price-preview">
-                                        Selling Price: ₹
-                                        {Math.round((productForm.basePrice || 0) * (1 - (productForm.discountPercent || 0) / 100))}
-                                    </div>
-                                </div>
-                                <div className="form-row">
-                                    <select
-                                        value={productForm.category}
-                                        onChange={e => setProductForm({ ...productForm, category: e.target.value })}
-                                        required
-                                    >
-                                        <option value="">Select Category</option>
-                                        {categories.map(cat => (
-                                            <option key={cat.id} value={cat.name}>{cat.name}</option>
-                                        ))}
-                                    </select>
-                                    <input
-                                        placeholder="Product Code"
-                                        value={productForm.artist}
-                                        onChange={e => setProductForm({ ...productForm, artist: e.target.value })}
-                                    />
-                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', marginTop: '1rem' }}>
-                                        <input
-                                            type="checkbox"
-                                            id="newArrival"
-                                            checked={productForm.isNewArrival || false}
-                                            onChange={e => setProductForm({ ...productForm, isNewArrival: e.target.checked })}
-                                            style={{ width: 'auto', margin: 0 }}
-                                        />
-                                        <label htmlFor="newArrival" style={{ marginBottom: 0, fontWeight: 'bold', color: '#D4AF37' }}>Mark as New Arrival</label>
-                                    </div>
-
-                                </div>
-                                <textarea
-                                    placeholder="Description"
-                                    value={productForm.description}
-                                    onChange={e => setProductForm({ ...productForm, description: e.target.value })}
-                                />
-
-                                <div className="url-input-wrapper" style={{ marginTop: '1rem', marginBottom: '1rem', padding: '1rem', background: '#f8f9fa', borderRadius: '8px' }}>
-                                    <label style={{ display: 'block', marginBottom: '0.5rem', fontWeight: 'bold' }}>OR Add Image via URL (One per line)</label>
-                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '0.5rem' }}>
-                                        <textarea
-                                            placeholder="Paste image links here (one per line)..."
-                                            id="imageUrlInput"
-                                            rows="3"
-                                            style={{ width: '100%', padding: '0.5rem', border: '1px solid #ddd', borderRadius: '4px', resize: 'vertical' }}
-                                        />
-                                        <button
-                                            type="button"
-                                            className="save-btn"
-                                            style={{ alignSelf: 'flex-start' }}
-                                            onClick={() => {
-                                                const input = document.getElementById('imageUrlInput');
-                                                const rawValue = input.value.trim();
-                                                if (!rawValue) return;
-
-                                                const urls = rawValue.split(/[\n,]+/).map(u => u.trim()).filter(u => u);
-
-                                                const processedUrls = urls.map(url => {
-                                                    // Google Drive Link Converter
-                                                    if (url.includes('drive.google.com')) {
-                                                        try {
-                                                            const idMatch = url.match(/[-\w]{25,}/);
-                                                            if (idMatch) {
-                                                                // Use the lh3.googleusercontent.com endpoint for best reliability
-                                                                return `https://lh3.googleusercontent.com/d/${idMatch[0]}=w1000`;
-                                                            }
-                                                        } catch {
-                                                            console.warn('Failed to convert Drive link:', url);
-                                                        }
-                                                    }
-                                                    return url;
-                                                });
-
-                                                setProductForm(prev => {
-                                                    const newImages = [...(prev.images || []), ...processedUrls];
-                                                    return {
-                                                        ...prev,
-                                                        images: newImages,
-                                                        imageUrl: prev.imageUrl || newImages[0]
-                                                    };
-                                                });
-                                                input.value = '';
-                                            }}
-                                        >
-                                            Add URLs
-                                        </button>
-                                    </div>
-                                    <p className="text-sm" style={{ color: '#666', marginTop: '0.5rem' }}>
-                                        Note: For Google Drive, ensure the file access is set to <strong>"Anyone with the link"</strong>.
-                                    </p>
-                                </div>
-
-                                <div className="file-input-wrapper">
-                                    <label>Product Images (Select multiple):</label>
-                                    <input type="file" accept="image/*" multiple onChange={handleImageUpload} disabled={uploading} />
-                                    {uploading && (
-                                        <p className="loading-text" style={{ color: '#D4AF37', fontWeight: 'bold' }}>
-                                            Uploading... {uploadProgress ? `(${uploadProgress} completed)` : ''}
-                                        </p>
-                                    )}
-                                    <div className="image-previews">
-                                        {(productForm.images || []).map((img, index) => (
-                                            <div key={index} className="preview-item">
-                                                <img src={img} alt={`Preview ${index}`} className="img-preview-small" />
-                                                <button type="button" onClick={() => removeImage(index)} className="remove-img-btn">×</button>
-                                            </div>
-                                        ))}
-                                    </div>
-                                </div>
-                                <div className="form-actions">
-                                    <button type="submit" className="save-btn">{isEditing ? 'Update Product' : 'Add Product'}</button>
-                                    {isEditing && <button type="button" onClick={resetForm} className="cancel-btn">Cancel</button>}
-                                </div>
-                            </form>
-
-                            <div className="products-list">
-                                <h3>Current Products</h3>
-                                <table>
-                                    <thead>
-                                        <tr>
-                                            <th>Image</th>
-                                            <th>Name</th>
-                                            <th>Price</th>
-                                            <th>Actions</th>
-                                        </tr>
-                                    </thead>
-                                    <tbody>
-                                        {products.map(p => (
-                                            <tr key={p.id}>
-                                                <td><img src={p.imageUrl} alt={p.title} className="table-img" /></td>
-                                                <td>{p.title} {p.isNewArrival && <span className="badge" style={{ background: '#D4AF37', color: '#000', fontSize: '0.7em' }}>NEW</span>}</td>
-                                                <td>
-                                                    <div>MRP: ₹{p.basePrice || p.price}</div>
-                                                    {p.discountPercent > 0 && (
-                                                        <div className="discount-info">
-                                                            <span className="badge">{p.discountPercent}% OFF</span>
-                                                            <span className="final-price">₹{p.price}</span>
-                                                        </div>
-                                                    )}
-                                                </td>
-                                                <td>
-                                                    <button onClick={() => startEdit(p)} className="edit-btn">Edit</button>
-                                                    <button onClick={() => deleteProduct(p.id)} className="delete-btn">Delete</button>
-                                                </td>
-                                            </tr>
-                                        ))}
-                                    </tbody>
-                                </table>
-                            </div>
-                        </div>
+                        <ProductWorkspace
+                            products={products}
+                            productsLoading={productsLoading}
+                            productsError={productsError}
+                            reloadProducts={reloadProducts}
+                            categories={categories}
+                            addProduct={addProduct}
+                            updateProduct={updateProduct}
+                            inlineUpdateProductPrice={inlineUpdateProductPrice}
+                            deleteProduct={deleteProduct}
+                        />
                     )}
 
                     {activeTab === 'qr' && (
@@ -832,22 +486,55 @@ const AdminDashboard = () => {
                                                     <td className="address-cell">{order.customer?.address || '-'}</td>
                                                     <td>
                                                         <div className="font-bold">₹{(order.total || 0).toFixed(2)}</div>
-                                                        {order.deliveryCharge !== undefined && (
+                                                        {order.deliveryCharge === null || order.status === 'Quote Pending' ? (
+                                                            <div style={{ fontSize: '0.75rem', color: '#b45309', marginTop: '2px' }}>
+                                                                Courier charge pending confirmation
+                                                            </div>
+                                                        ) : order.deliveryCharge !== undefined && (
                                                             <div style={{ fontSize: '0.75rem', color: '#B58D3D', marginTop: '2px' }}>
                                                                 Del: {order.deliveryCharge === 0 ? 'FREE' : `₹${order.deliveryCharge}`}
-                                                                {order.deliveryBreakdown && (order.deliveryBreakdown.sareeSurcharge > 0 || order.deliveryBreakdown.jewelsSurcharge > 0) && (
-                                                                    <span> (Base: ₹{order.deliveryBreakdown.effectiveBaseCharge}{order.deliveryBreakdown.sareeSurcharge > 0 ? `, Sarees: +₹${order.deliveryBreakdown.sareeSurcharge}` : ''}{order.deliveryBreakdown.jewelsSurcharge > 0 ? `, Jewels: +₹${order.deliveryBreakdown.jewelsSurcharge}` : ''})</span>
+                                                                {order.deliveryBreakdown?.reason && (
+                                                                    <span> ({order.deliveryBreakdown.reason})</span>
                                                                 )}
                                                             </div>
                                                         )}
                                                     </td>
                                                     <td>
-                                                        <span className={`status-badge ${(order.status || 'pending').toLowerCase()}`}>
+                                                        <span className={`status-badge ${(order.status || 'pending').toLowerCase().replace(/\s+/g, '-')}`}>
                                                             {order.status || 'Pending'}
                                                         </span>
                                                     </td>
                                                     <td>
-                                                        {order.status === 'Pending' ? (
+                                                        {order.status === 'Quote Pending' ? (
+                                                            <div style={{ display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
+                                                                <input
+                                                                    type="number"
+                                                                    min="0"
+                                                                    placeholder="Courier quote (₹)"
+                                                                    aria-label={`Courier quote for ${order.id}`}
+                                                                    value={quoteDrafts[order.id] ?? ''}
+                                                                    onChange={(e) => setQuoteDrafts((prev) => ({ ...prev, [order.id]: e.target.value }))}
+                                                                    style={{ width: '130px', margin: 0, padding: '0.3rem 0.45rem' }}
+                                                                />
+                                                                <button
+                                                                    type="button"
+                                                                    className="save-btn"
+                                                                    disabled={quoteBusyId === order.id}
+                                                                    onClick={async () => {
+                                                                        setQuoteBusyId(order.id);
+                                                                        try {
+                                                                            await updateOrderQuote(order.id, { amount: quoteDrafts[order.id] });
+                                                                        } catch (err) {
+                                                                            alert(err?.message || 'Failed to save courier quote.');
+                                                                        } finally {
+                                                                            setQuoteBusyId(null);
+                                                                        }
+                                                                    }}
+                                                                >
+                                                                    {quoteBusyId === order.id ? 'Saving...' : 'Confirm Quote'}
+                                                                </button>
+                                                            </div>
+                                                        ) : (order.status === 'Pending' || order.status === 'Quote Confirmed') ? (
                                                             <button
                                                                 onClick={() => handleVerify(order.id)}
                                                                 className="verify-btn"
@@ -1441,334 +1128,10 @@ const AdminDashboard = () => {
 
                     
                     {activeTab === 'delivery' && (
-                        <div className="delivery-section">
-                            <div className="section-header">
-                                <div>
-                                    <h2>State-wise Delivery Charges (India)</h2>
-                                    <p style={{ color: '#666', fontSize: '0.92rem', marginTop: '4px' }}>
-                                        Configure delivery rates for all 28 states and 8 union territories. Delivery is calculated dynamically at checkout based on shipping state.
-                                    </p>
-                                </div>
-                            </div>
-
-                            <form onSubmit={handleSaveDeliverySettings}>
-                                {deliveryError && (
-                                    <div style={{ background: '#f8d7da', color: '#721c24', padding: '0.85rem 1.2rem', borderRadius: '8px', marginBottom: '1.5rem', border: '1px solid #f5c6cb', fontWeight: '500' }}>
-                                        ⚠️ {deliveryError}
-                                    </div>
-                                )}
-                                {deliverySavedMsg && (
-                                    <div style={{ background: '#d4edda', color: '#155724', padding: '0.85rem 1.2rem', borderRadius: '8px', marginBottom: '1.5rem', border: '1px solid #c3e6cb', fontWeight: '500' }}>
-                                        ✅ {deliverySavedMsg}
-                                    </div>
-                                )}
-
-                                {/* Global Delivery Parameters */}
-                                <div className="account-card" style={{ maxWidth: '800px', marginBottom: '1.5rem' }}>
-                                    <h3>General Delivery Settings</h3>
-                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))', gap: '1rem', marginTop: '1rem' }}>
-                                        <div className="form-group">
-                                            <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer' }}>
-                                                <input
-                                                    type="checkbox"
-                                                    checked={localDeliverySettings?.isEnabled !== false}
-                                                    onChange={e => setLocalDeliverySettings({ ...localDeliverySettings, isEnabled: e.target.checked })}
-                                                    style={{ width: '18px', height: '18px', margin: 0 }}
-                                                />
-                                                <span>Enable Delivery Charges</span>
-                                            </label>
-                                            <span className="text-sm">When disabled, delivery is free for all orders.</span>
-                                        </div>
-
-                                        <div className="form-group">
-                                            <label>Default Rate (₹) for unlisted states</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                value={localDeliverySettings?.defaultRate !== undefined ? localDeliverySettings.defaultRate : 100}
-                                                onChange={e => setLocalDeliverySettings({ ...localDeliverySettings, defaultRate: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                                required
-                                            />
-                                            <span className="text-sm">Applies if a state's rate is unset.</span>
-                                        </div>
-
-                                        <div className="form-group">
-                                            <label>Free Delivery for Narayani Gallery (Jewellery) (₹)</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                placeholder="5000"
-                                                value={localDeliverySettings?.jewelsFreeDeliveryThreshold !== undefined ? localDeliverySettings.jewelsFreeDeliveryThreshold : 5000}
-                                                onChange={e => setLocalDeliverySettings({ ...localDeliverySettings, jewelsFreeDeliveryThreshold: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                            />
-                                            <span className="text-sm">Orders with Narayani Gallery items at or above this amount get free delivery.</span>
-                                        </div>
-
-                                        <div className="form-group">
-                                            <label>Free Delivery for Signature Sarees (₹)</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                placeholder="10000"
-                                                value={localDeliverySettings?.drapesFreeDeliveryThreshold !== undefined ? localDeliverySettings.drapesFreeDeliveryThreshold : 10000}
-                                                onChange={e => setLocalDeliverySettings({ ...localDeliverySettings, drapesFreeDeliveryThreshold: Math.max(0, parseFloat(e.target.value) || 0) })}
-                                            />
-                                            <span className="text-sm">Orders with Signature Sarees items at or above this amount get free delivery.</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* Signature Sarees Quantity-based Delivery Card */}
-                                <div className="account-card" style={{ maxWidth: '800px', marginBottom: '1.5rem', borderTop: '4px solid #880e4f' }}>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                                        <h3 style={{ margin: 0 }}>🥻 Signature Sarees — Quantity-based Delivery</h3>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontWeight: 'bold', fontSize: '0.9rem' }}>
-                                            <input
-                                                type="checkbox"
-                                                checked={localDeliverySettings?.sareeQuantityDelivery?.isEnabled === true}
-                                                onChange={e => {
-                                                    const current = localDeliverySettings?.sareeQuantityDelivery || { blockSize: 5, chargePerBlock: 50 };
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        sareeQuantityDelivery: {
-                                                            ...current,
-                                                            isEnabled: e.target.checked
-                                                        }
-                                                    });
-                                                }}
-                                                style={{ width: '18px', height: '18px', margin: 0 }}
-                                            />
-                                            <span>Enable Saree Quantity Surcharge</span>
-                                        </label>
-                                    </div>
-                                    <p style={{ color: '#666', fontSize: '0.88rem', margin: '0 0 1rem 0' }}>
-                                        The first block of sarees is covered by the shipping state's base delivery charge. Each additional block (or partial block) incurs the configured fee.
-                                    </p>
-
-                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem' }}>
-                                        <div className="form-group">
-                                            <label>Sarees per delivery block *</label>
-                                            <input
-                                                type="number"
-                                                min="1"
-                                                step="1"
-                                                placeholder="5"
-                                                value={localDeliverySettings?.sareeQuantityDelivery?.blockSize !== undefined ? localDeliverySettings.sareeQuantityDelivery.blockSize : 5}
-                                                onChange={e => {
-                                                    const val = e.target.value === '' ? '' : parseInt(e.target.value, 10);
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        sareeQuantityDelivery: {
-                                                            ...(localDeliverySettings?.sareeQuantityDelivery || {}),
-                                                            blockSize: val
-                                                        }
-                                                    });
-                                                }}
-                                            />
-                                            <span className="text-sm">Positive whole number (e.g. 5). The first block is covered by the base charge.</span>
-                                        </div>
-
-                                        <div className="form-group">
-                                            <label>Additional delivery charge per saree block (₹) *</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                step="1"
-                                                placeholder="50"
-                                                value={localDeliverySettings?.sareeQuantityDelivery?.chargePerBlock !== undefined ? localDeliverySettings.sareeQuantityDelivery.chargePerBlock : 50}
-                                                onChange={e => {
-                                                    const val = e.target.value === '' ? '' : parseFloat(e.target.value);
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        sareeQuantityDelivery: {
-                                                            ...(localDeliverySettings?.sareeQuantityDelivery || {}),
-                                                            chargePerBlock: val
-                                                        }
-                                                    });
-                                                }}
-                                            />
-                                            <span className="text-sm">Applies once for each additional block. A partially filled additional block incurs the full additional charge.</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* Narayani Gallery Quantity-based Delivery Card */}
-                                <div className="account-card" style={{ maxWidth: '800px', marginBottom: '1.5rem', borderTop: '4px solid #D4AF37' }}>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.5rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                                        <h3 style={{ margin: 0 }}>💎 Narayani Gallery — Quantity-based Delivery</h3>
-                                        <label style={{ display: 'flex', alignItems: 'center', gap: '0.5rem', cursor: 'pointer', fontWeight: 'bold', fontSize: '0.9rem' }}>
-                                            <input
-                                                type="checkbox"
-                                                checked={localDeliverySettings?.jewelsQuantityDelivery?.isEnabled === true}
-                                                onChange={e => {
-                                                    const current = localDeliverySettings?.jewelsQuantityDelivery || { blockSize: 3, chargePerBlock: 30 };
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        jewelsQuantityDelivery: {
-                                                            ...current,
-                                                            isEnabled: e.target.checked
-                                                        }
-                                                    });
-                                                }}
-                                                style={{ width: '18px', height: '18px', margin: 0 }}
-                                            />
-                                            <span>Enable Jewellery Quantity Surcharge</span>
-                                        </label>
-                                    </div>
-                                    <p style={{ color: '#666', fontSize: '0.88rem', margin: '0 0 1rem 0' }}>
-                                        The first block of jewellery items is covered by the shipping state's base delivery charge. Each additional block (or partial block) incurs the configured fee.
-                                    </p>
-
-                                    <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: '1rem' }}>
-                                        <div className="form-group">
-                                            <label>Jewellery units per delivery block *</label>
-                                            <input
-                                                type="number"
-                                                min="1"
-                                                step="1"
-                                                placeholder="3"
-                                                value={localDeliverySettings?.jewelsQuantityDelivery?.blockSize !== undefined ? localDeliverySettings.jewelsQuantityDelivery.blockSize : 3}
-                                                onChange={e => {
-                                                    const val = e.target.value === '' ? '' : parseInt(e.target.value, 10);
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        jewelsQuantityDelivery: {
-                                                            ...(localDeliverySettings?.jewelsQuantityDelivery || {}),
-                                                            blockSize: val
-                                                        }
-                                                    });
-                                                }}
-                                            />
-                                            <span className="text-sm">Positive whole number (e.g. 3). The first block is covered by the base charge.</span>
-                                        </div>
-
-                                        <div className="form-group">
-                                            <label>Additional delivery charge per jewellery block (₹) *</label>
-                                            <input
-                                                type="number"
-                                                min="0"
-                                                step="1"
-                                                placeholder="30"
-                                                value={localDeliverySettings?.jewelsQuantityDelivery?.chargePerBlock !== undefined ? localDeliverySettings.jewelsQuantityDelivery.chargePerBlock : 30}
-                                                onChange={e => {
-                                                    const val = e.target.value === '' ? '' : parseFloat(e.target.value);
-                                                    setLocalDeliverySettings({
-                                                        ...localDeliverySettings,
-                                                        jewelsQuantityDelivery: {
-                                                            ...(localDeliverySettings?.jewelsQuantityDelivery || {}),
-                                                            chargePerBlock: val
-                                                        }
-                                                    });
-                                                }}
-                                            />
-                                            <span className="text-sm">Applies once for each additional block. A partially filled additional block incurs the full additional charge.</span>
-                                        </div>
-                                    </div>
-                                </div>
-
-                                {/* State Rates Table */}
-                                <div className="account-card" style={{ maxWidth: '800px' }}>
-                                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem', flexWrap: 'wrap', gap: '0.5rem' }}>
-                                        <h3>State & Union Territory Rates ({INDIAN_STATES_AND_UTS.length} Total)</h3>
-                                        <input
-                                            type="text"
-                                            placeholder="Search state/UT (e.g. Tamil Nadu, Kerala)..."
-                                            value={deliverySearch}
-                                            onChange={e => setDeliverySearch(e.target.value)}
-                                            style={{ maxWidth: '300px', marginBottom: 0, padding: '0.5rem' }}
-                                        />
-                                    </div>
-
-                                    <div style={{ maxHeight: '520px', overflowY: 'auto', border: '1px solid #eee', borderRadius: '6px' }}>
-                                        <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-                                            <thead style={{ position: 'sticky', top: 0, background: '#1a0b0e', color: '#D4AF37', zIndex: 5 }}>
-                                                <tr>
-                                                    <th style={{ padding: '0.75rem', textAlign: 'left' }}>State / Union Territory</th>
-                                                    <th style={{ padding: '0.75rem', textAlign: 'left', width: '180px' }}>Delivery Charge (₹)</th>
-                                                    <th style={{ padding: '0.75rem', textAlign: 'left', width: '180px' }}>Status / Quick Set</th>
-                                                </tr>
-                                            </thead>
-                                            <tbody>
-                                                {INDIAN_STATES_AND_UTS
-                                                    .filter(st => !deliverySearch || st.toLowerCase().includes(deliverySearch.toLowerCase()))
-                                                    .map(st => {
-                                                        const rates = localDeliverySettings?.stateRates || {};
-                                                        const rawVal = rates[st];
-                                                        const isExplicitlyConfigured = rawVal !== undefined && rawVal !== null && rawVal !== '';
-                                                        const displayVal = isExplicitlyConfigured ? rawVal : '';
-                                                        const isZero = Number(rawVal) === 0 && isExplicitlyConfigured;
-
-                                                        return (
-                                                            <tr key={st} style={{ borderBottom: '1px solid #eee', background: st === 'Tamil Nadu' ? 'rgba(212, 175, 55, 0.08)' : 'transparent' }}>
-                                                                <td style={{ padding: '0.75rem', fontWeight: st === 'Tamil Nadu' ? 'bold' : 'normal' }}>
-                                                                    {st} {st === 'Tamil Nadu' && <span style={{ fontSize: '0.75rem', background: '#D4AF37', color: '#1a0b0e', padding: '2px 6px', borderRadius: '4px', marginLeft: '6px' }}>Primary Base</span>}
-                                                                </td>
-                                                                <td style={{ padding: '0.75rem' }}>
-                                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '0.3rem' }}>
-                                                                        <span style={{ fontWeight: 'bold' }}>₹</span>
-                                                                        <input
-                                                                            type="number"
-                                                                            min="0"
-                                                                            step="1"
-                                                                            placeholder={`Default (${localDeliverySettings?.defaultRate ?? 100})`}
-                                                                            value={displayVal}
-                                                                            onChange={e => handleStateRateChange(st, e.target.value)}
-                                                                            style={{ margin: 0, padding: '0.4rem 0.6rem', width: '130px', fontWeight: isExplicitlyConfigured ? 'bold' : 'normal' }}
-                                                                        />
-                                                                    </div>
-                                                                </td>
-                                                                <td style={{ padding: '0.75rem' }}>
-                                                                    <div style={{ display: 'flex', gap: '0.4rem', alignItems: 'center' }}>
-                                                                        {isZero ? (
-                                                                            <span style={{ color: '#28a745', fontWeight: 'bold', fontSize: '0.85rem' }}>FREE</span>
-                                                                        ) : isExplicitlyConfigured ? (
-                                                                            <span style={{ color: '#333', fontSize: '0.85rem' }}>Configured</span>
-                                                                        ) : (
-                                                                            <span style={{ color: '#888', fontStyle: 'italic', fontSize: '0.85rem' }}>Uses Default</span>
-                                                                        )}
-                                                                        <button
-                                                                            type="button"
-                                                                            onClick={() => handleStateRateChange(st, '0')}
-                                                                            style={{ padding: '2px 6px', fontSize: '0.75rem', background: '#e8f5e9', color: '#2e7d32', border: '1px solid #c8e6c9', borderRadius: '3px', cursor: 'pointer' }}
-                                                                            title="Set Free Delivery for this state"
-                                                                        >
-                                                                            Free
-                                                                        </button>
-                                                                        {isExplicitlyConfigured && (
-                                                                            <button
-                                                                                type="button"
-                                                                                onClick={() => {
-                                                                                    const nextRates = { ...(localDeliverySettings?.stateRates || {}) };
-                                                                                    delete nextRates[st];
-                                                                                    setLocalDeliverySettings({ ...localDeliverySettings, stateRates: nextRates });
-                                                                                }}
-                                                                                style={{ padding: '2px 6px', fontSize: '0.75rem', background: '#f5f5f5', color: '#666', border: '1px solid #ddd', borderRadius: '3px', cursor: 'pointer' }}
-                                                                                title="Reset to default rate"
-                                                                            >
-                                                                                Reset
-                                                                            </button>
-                                                                        )}
-                                                                    </div>
-                                                                </td>
-                                                            </tr>
-                                                        );
-                                                    })
-                                                }
-                                            </tbody>
-                                        </table>
-                                    </div>
-
-                                    <div style={{ marginTop: '1.5rem', display: 'flex', alignItems: 'center', gap: '1rem' }}>
-                                        <button type="submit" className="save-btn" style={{ background: '#28a745', padding: '0.8rem 2rem', fontSize: '1rem' }}>
-                                            Save Delivery Settings
-                                        </button>
-                                        {deliverySavedMsg && (
-                                            <span className="success-msg" style={{ margin: 0 }}>{deliverySavedMsg}</span>
-                                        )}
-                                    </div>
-                                </div>
-                            </form>
-                        </div>
+                        <ShippingSettingsPanel
+                            deliverySettings={deliverySettings}
+                            updateDeliverySettings={updateDeliverySettings}
+                        />
                     )}
 
 

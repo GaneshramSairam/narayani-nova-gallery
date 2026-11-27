@@ -1,26 +1,67 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-import { db } from '../firebase';
-import { ref, onValue, set, push, remove, update } from "firebase/database";
-import { INITIAL_DELIVERY_SETTINGS, calculateDeliveryCharge, validateDeliverySettings } from '../utils/deliveryUtils';
+import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
+import {
+    dbRef,
+    dbOnValue,
+    dbSet,
+    dbPush,
+    dbRemove,
+    dbUpdate,
+    dbGet
+} from '../services/dataService';
+import {
+    INITIAL_DELIVERY_SETTINGS,
+    calculateDeliveryCharge,
+    validateDeliverySettings
+} from '../utils/deliveryUtils';
 import { resolveProductStore, resolveCategoryStore } from '../utils/storeConstants';
 import { DEFAULT_STORE_WATERMARKS } from '../utils/watermarkConstants';
 
 const AdminContext = createContext();
 
+// eslint-disable-next-line react-refresh/only-export-components
 export const useAdmin = () => useContext(AdminContext);
 
+const DEFAULT_ADMIN = {
+    email: 'admin@nila.local',
+    password: 'Nila@123'
+};
+
+const DEFAULT_PROMOTIONS = [
+    {
+        id: 'promo-1',
+        text: '✨ Flat 20% OFF on all Temple & Antique Jewellery | Use Code: NILA20',
+        badge: '⚡ FLASH DEAL',
+        link: '',
+        isActive: true,
+        createdAt: new Date().toISOString()
+    },
+    {
+        id: 'promo-2',
+        text: '🚚 Free Insured Express Delivery across India on all orders above ₹499',
+        badge: '🚚 FREE DELIVERY',
+        link: '',
+        isActive: true,
+        createdAt: new Date().toISOString()
+    },
+    {
+        id: 'promo-3',
+        text: '💎 Handcrafted 925 Silver & Gold Curations | New Collection Live Now',
+        badge: '🔥 SPECIAL OFFER',
+        link: '',
+        isActive: true,
+        createdAt: new Date().toISOString()
+    }
+];
+
 export const AdminProvider = ({ children }) => {
-
-
     // --- Activity Logging ---
     const [activityLogs, setActivityLogs] = useState([]);
 
     useEffect(() => {
-        const logsRef = ref(db, 'activityLogs');
-        const unsubscribe = onValue(logsRef, (snapshot) => {
+        const logsRef = dbRef('activityLogs');
+        const unsubscribe = dbOnValue(logsRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
-                // Convert object to array and sort by timestamp desc
                 const logsArray = Object.values(data).sort((a, b) =>
                     new Date(b.timestamp) - new Date(a.timestamp)
                 );
@@ -32,42 +73,39 @@ export const AdminProvider = ({ children }) => {
         return () => unsubscribe();
     }, []);
 
-    const logActivity = (actionType, details = '', relatedId = null, userInfo = {}) => {
-        const newLog = {
-            id: 'LOG-' + Date.now() + '-' + Math.random().toString(36).substr(2, 9),
-            timestamp: new Date().toISOString(),
-            actionType,
-            details,
-            orderId: relatedId,
-            userName: userInfo.name || 'Super Admin',
-            userEmail: userInfo.email || 'admin',
-            phone: userInfo.phone || '',
-        };
-
-        const newLogRef = push(ref(db, 'activityLogs'));
-        set(newLogRef, newLog);
-    };
+    const logActivity = useCallback(async (actionType, details = '', relatedId = null, userInfo = {}) => {
+        try {
+            const newLog = {
+                id: 'LOG-' + Date.now() + '-' + Math.random().toString(36).slice(2, 11),
+                timestamp: new Date().toISOString(),
+                actionType,
+                details,
+                orderId: relatedId,
+                userName: userInfo.name || 'Super Admin',
+                userEmail: userInfo.email || 'admin',
+                phone: userInfo.phone || '',
+            };
+            const newLogRef = dbPush(dbRef('activityLogs'));
+            await dbSet(newLogRef, newLog);
+        } catch (err) {
+            console.warn('Activity log write skipped:', err?.message || err);
+        }
+    }, []);
 
     // --- Authentication State ---
-    const DEFAULT_ADMIN = {
-        email: 'admin@nila.local',
-        password: 'Nila@123'
-    };
-
     const [adminUser, setAdminUser] = useState(DEFAULT_ADMIN);
     const [isAuthenticated, setIsAuthenticated] = useState(() => {
         return localStorage.getItem('isAdminAuthenticated') === 'true';
     });
 
     useEffect(() => {
-        const adminRef = ref(db, 'adminUser');
-        const unsubscribe = onValue(adminRef, (snapshot) => {
+        const adminRef = dbRef('adminUser');
+        const unsubscribe = dbOnValue(adminRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
                 setAdminUser(data);
             } else {
-                // Initialize if missing
-                set(adminRef, DEFAULT_ADMIN);
+                dbSet(adminRef, DEFAULT_ADMIN).catch(() => {});
             }
         });
         return () => unsubscribe();
@@ -91,72 +129,146 @@ export const AdminProvider = ({ children }) => {
         localStorage.removeItem('isAdminAuthenticated');
     };
 
-    const updateAdminCredentials = (newEmail, newPassword) => {
-        set(ref(db, 'adminUser'), { email: newEmail, password: newPassword });
-        logActivity('ADMIN_CREDENTIALS_CHANGED', `Admin email changed to ${newEmail}`);
+    const updateAdminCredentials = async (newEmail, newPassword) => {
+        await dbSet(dbRef('adminUser'), { email: newEmail, password: newPassword });
+        await logActivity('ADMIN_CREDENTIALS_CHANGED', `Admin email changed to ${newEmail}`);
     };
 
     // --- Products State ---
     const [products, setProducts] = useState([]);
+    const [productsLoading, setProductsLoading] = useState(true);
+    const [productsError, setProductsError] = useState(null);
 
-    useEffect(() => {
-        const productsRef = ref(db, 'products');
-        const unsubscribe = onValue(productsRef, (snapshot) => {
-            const data = snapshot.val();
-            if (data) {
-                const list = Object.values(data).map(p => ({
-                    ...p,
-                    store: p.store || resolveProductStore(p)
-                }));
-                setProducts(list);
-            } else {
-                // Initialize with default artworks if empty (only once)
-                // We check if it's truly empty to avoid overwriting deletions
-                // For simplicity in this prototype, we'll just set empty or manual init
-                // But to keep the site working, let's seed if absolutely nothing exists
-                // set(productsRef, initialArtworks); // Uncomment to auto-seed
-                setProducts([]);
+    const subscribeProducts = useCallback(() => {
+        const productsRef = dbRef('products');
+        return dbOnValue(
+            productsRef,
+            (snapshot) => {
+                const data = snapshot.val();
+                if (data) {
+                    const list = Object.values(data).map((p) => ({
+                        ...p,
+                        store: p.store || resolveProductStore(p)
+                    }));
+                    setProducts(list);
+                } else {
+                    setProducts([]);
+                }
+                setProductsLoading(false);
+                setProductsError(null);
+            },
+            (err) => {
+                setProductsLoading(false);
+                setProductsError({
+                    code: err?.code || 'UNKNOWN',
+                    message: err?.message || 'Failed to load products.'
+                });
             }
-        });
-        return () => unsubscribe();
+        );
     }, []);
 
-    const addProduct = (product) => {
-        const newProductRef = push(ref(db, 'products'));
+    const loadProductsSubscription = useCallback(() => {
+        setProductsLoading(true);
+        setProductsError(null);
+        return subscribeProducts();
+    }, [subscribeProducts]);
+
+    useEffect(() => {
+        const unsubscribe = subscribeProducts();
+        return () => unsubscribe();
+    }, [subscribeProducts]);
+
+    const addProduct = async (product) => {
+        const newProductRef = dbPush(dbRef('products'));
         const resolvedStore = product.store || resolveProductStore(product);
-        const newProduct = { ...product, store: resolvedStore, id: newProductRef.key };
-        set(newProductRef, newProduct);
-        logActivity('PRODUCT_ADDED', `Added product: ${product.title}`);
+        const nowIso = new Date().toISOString();
+        const newProduct = {
+            ...product,
+            store: resolvedStore,
+            id: newProductRef.key,
+            createdAt: nowIso,
+            updatedAt: nowIso,
+            version: 1
+        };
+        await dbSet(newProductRef, newProduct);
+        await logActivity('PRODUCT_ADDED', `Added product: ${product.title}`, newProduct.id);
+        return newProduct;
     };
 
-    const updateProduct = (id, updatedData) => {
-        const productRef = ref(db, `products/${id}`);
-        update(productRef, updatedData);
-        logActivity('PRODUCT_UPDATED', `Updated product ID: ${id}`);
+    const updateProduct = async (id, updatedData, options = {}) => {
+        const productRef = dbRef(`products/${id}`);
+        if (options.expectedUpdatedAt || options.expectedVersion !== undefined) {
+            const snap = await dbGet(productRef);
+            const latest = snap.val();
+            if (latest) {
+                const latestUpdatedAt = latest.updatedAt || '';
+                const latestVersion = latest.version || 1;
+                if (
+                    (options.expectedUpdatedAt && latestUpdatedAt && latestUpdatedAt !== options.expectedUpdatedAt) ||
+                    (options.expectedVersion !== undefined && latestVersion !== options.expectedVersion)
+                ) {
+                    const err = new Error(
+                        'Concurrent edit detected: this product was updated elsewhere. Reload the latest version before saving.'
+                    );
+                    err.code = 'CONCURRENT_EDIT_CONFLICT';
+                    err.latestProduct = latest;
+                    throw err;
+                }
+            }
+        }
+        const nowIso = new Date().toISOString();
+        const current = products.find((p) => p.id === id);
+        const nextVersion = (current?.version || 1) + 1;
+        // Preserve createdAt; only update updatedAt
+        const payload = {
+            ...updatedData,
+            updatedAt: nowIso,
+            version: nextVersion
+        };
+        delete payload.createdAt;
+        await dbUpdate(productRef, payload);
+        await logActivity('PRODUCT_UPDATED', `Updated product ID: ${id}`, id);
+        return { id, ...current, ...payload };
     };
 
-    
-    const bulkUpdateProductsStore = (productIds, targetStore) => {
+    const inlineUpdateProductPrice = async (
+        id,
+        { basePrice, discountPercent, price, expectedUpdatedAt, expectedVersion }
+    ) => {
+        return updateProduct(
+            id,
+            { basePrice, discountPercent, price },
+            { expectedUpdatedAt, expectedVersion }
+        );
+    };
+
+    const bulkUpdateProductsStore = async (productIds, targetStore) => {
         if (!Array.isArray(productIds) || productIds.length === 0) return;
         const updates = {};
-        productIds.forEach(id => {
-            updates['products/' + id + '/store'] = targetStore;
+        const nowIso = new Date().toISOString();
+        productIds.forEach((id) => {
+            updates[`products/${id}/store`] = targetStore;
+            updates[`products/${id}/updatedAt`] = nowIso;
         });
-        update(ref(db), updates);
-        logActivity('PRODUCTS_BULK_STORE_ASSIGNED', `Assigned ${productIds.length} products to ${targetStore === 'jewels' ? 'Narayani Gallery' : 'Signature Sarees'}`);
+        await dbUpdate(dbRef(), updates);
+        await logActivity(
+            'PRODUCTS_BULK_STORE_ASSIGNED',
+            `Assigned ${productIds.length} products to ${targetStore === 'jewels' ? 'Narayani Gallery' : 'Signature Sarees'}`
+        );
     };
-    const deleteProduct = (id) => {
-        const product = products.find(p => p.id === id);
-        remove(ref(db, `products/${id}`));
-        logActivity('PRODUCT_DELETED', `Deleted product: ${product ? product.title : id}`);
+
+    const deleteProduct = async (id) => {
+        const product = products.find((p) => p.id === id);
+        await dbRemove(dbRef(`products/${id}`));
+        await logActivity('PRODUCT_DELETED', `Deleted product: ${product ? product.title : id}`, id);
     };
 
     // --- Orders State ---
     const [orders, setOrders] = useState([]);
 
     useEffect(() => {
-        const ordersRef = ref(db, 'orders');
-        const unsubscribe = onValue(ordersRef, (snapshot) => {
+        const ordersRef = dbRef('orders');
+        const unsubscribe = dbOnValue(ordersRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
                 const ordersArray = Object.values(data).sort((a, b) =>
@@ -170,56 +282,98 @@ export const AdminProvider = ({ children }) => {
         return () => unsubscribe();
     }, []);
 
-    const addOrder = (order) => {
+    // --- Delivery Settings State ---
+    const [deliverySettings, setDeliverySettings] = useState(INITIAL_DELIVERY_SETTINGS);
+
+    useEffect(() => {
+        const deliveryRef = dbRef('deliverySettings');
+        const unsubscribe = dbOnValue(deliveryRef, (snapshot) => {
+            const data = snapshot.val();
+            if (data) {
+                setDeliverySettings(data);
+            } else {
+                dbSet(deliveryRef, INITIAL_DELIVERY_SETTINGS).catch(() => {});
+                setDeliverySettings(INITIAL_DELIVERY_SETTINGS);
+            }
+        });
+        return () => unsubscribe();
+    }, []);
+
+    const updateDeliverySettings = async (newSettings) => {
+        if (!isAuthenticated) {
+            throw new Error('Unauthorized: Only logged in Super Admin can update delivery settings');
+        }
+        const validation = validateDeliverySettings(newSettings);
+        if (!validation.isValid) {
+            throw new Error(validation.error);
+        }
+        const versionedSettings = {
+            ...newSettings,
+            settingsVersion: `v-${Date.now()}`,
+            updatedAt: new Date().toISOString()
+        };
+        await dbSet(dbRef('deliverySettings'), versionedSettings);
+        await logActivity('DELIVERY_SETTINGS_UPDATED', 'Updated state-wise and saree shipping settings');
+        return versionedSettings;
+    };
+
+    const addOrder = async (order) => {
         const customId = `ORD-${Date.now()}`;
         const shippingState = order.shippingState || order.customer?.state || '';
         const orderItems = Array.isArray(order.items) ? order.items : [];
         const orderSubtotal = Number(order.subtotal !== undefined ? order.subtotal : order.total) || 0;
 
-        // Authoritative delivery calculation
+        // Authoritative delivery calculation using active settings and canonical product store
+        const normalizedItems = orderItems.map((item) => {
+            const canonical = products.find((p) => p.id === item.id);
+            const store = canonical?.store || item.store || resolveProductStore(canonical || item);
+            return { ...item, store };
+        });
+
         const deliveryResult = calculateDeliveryCharge(
             shippingState,
             orderSubtotal,
             deliverySettings,
-            orderItems
+            normalizedItems,
+            order.courierQuote || null
         );
-        const authoritativeDelCharge = deliveryResult ? deliveryResult.charge : (Number(order.deliveryCharge) || 0);
-        const authoritativeTotal = orderSubtotal + authoritativeDelCharge;
+
+        const isQuotePending = Boolean(deliveryResult?.isQuotePending);
+        const authoritativeDelCharge = isQuotePending
+            ? null
+            : (deliveryResult ? deliveryResult.charge : (Number(order.deliveryCharge) || 0));
+        const authoritativeTotal = isQuotePending
+            ? orderSubtotal
+            : (orderSubtotal + (authoritativeDelCharge || 0));
 
         const finalOrder = {
             ...order,
+            items: normalizedItems,
             id: customId,
             date: new Date().toISOString(),
-            status: 'Pending',
+            status: isQuotePending ? 'Quote Pending' : 'Pending',
+            quoteStatus: deliveryResult?.quoteRequired
+                ? (isQuotePending ? 'pending' : 'confirmed')
+                : 'not_required',
+            courierQuote: order.courierQuote || null,
             subtotal: orderSubtotal,
-            deliveryCharge: authoritativeDelCharge,
+            deliveryCharge: isQuotePending ? null : authoritativeDelCharge,
+            settingsVersion: deliverySettings?.settingsVersion || deliverySettings?.shippingPolicyMode || 'legacy_block',
             deliveryBreakdown: deliveryResult ? {
-                state: deliveryResult.state,
-                baseCharge: deliveryResult.baseCharge,
-                effectiveBaseCharge: deliveryResult.effectiveBaseCharge,
-                sareeCount: deliveryResult.sareeCount,
-                sareeBlockSize: deliveryResult.sareeBlockSize,
-                sareeAddlBlocks: deliveryResult.sareeAddlBlocks,
-                sareeSurcharge: deliveryResult.sareeSurcharge,
-                sareeSurchargeWaived: deliveryResult.sareeSurchargeWaived,
-                jewelsCount: deliveryResult.jewelsCount,
-                jewelsBlockSize: deliveryResult.jewelsBlockSize,
-                jewelsAddlBlocks: deliveryResult.jewelsAddlBlocks,
-                jewelsSurcharge: deliveryResult.jewelsSurcharge,
-                jewelsSurchargeWaived: deliveryResult.jewelsSurchargeWaived,
-                totalDeliveryCharge: deliveryResult.charge,
-                isFree: deliveryResult.isFree,
-                reason: deliveryResult.reason
+                ...deliveryResult,
+                totalDeliveryCharge: isQuotePending ? null : deliveryResult.charge
             } : null,
-            shippingState: shippingState,
+            shippingState,
             total: authoritativeTotal
         };
 
-        set(ref(db, `orders/${customId}`), finalOrder);
+        await dbSet(dbRef(`orders/${customId}`), finalOrder);
 
-        logActivity(
-            'CHECKOUT_SUBMITTED',
-            `Order placed for ₹${authoritativeTotal}`,
+        await logActivity(
+            isQuotePending ? 'COURIER_QUOTE_REQUESTED' : 'CHECKOUT_SUBMITTED',
+            isQuotePending
+                ? `Quote requested for ₹${orderSubtotal} (${shippingState})`
+                : `Order placed for ₹${authoritativeTotal}`,
             finalOrder.id,
             order.customer
         );
@@ -227,90 +381,135 @@ export const AdminProvider = ({ children }) => {
         return finalOrder;
     };
 
-    const verifyOrder = (orderId) => {
-        update(ref(db, `orders/${orderId}`), { status: 'Verified' });
-        logActivity('ORDER_VERIFIED', `Order verified`, orderId);
+    const updateOrderQuote = async (orderId, { amount, note = '' }) => {
+        if (!isAuthenticated) {
+            throw new Error('Unauthorized: Only logged in Super Admin can confirm courier quotes.');
+        }
+        const num = Number(amount);
+        if (!Number.isFinite(num) || num < 0) {
+            throw new Error('Courier quote amount must be a valid non-negative number.');
+        }
+        const target = orders.find((o) => o.id === orderId);
+        if (!target) {
+            throw new Error('Order not found.');
+        }
+        const quoteRecord = {
+            amount: Math.round(num * 100) / 100,
+            adminEmail: adminUser?.email || 'Super Admin',
+            timestamp: new Date().toISOString(),
+            status: 'confirmed',
+            note: String(note || '').trim()
+        };
+        const subtotal = Number(target.subtotal) || 0;
+        const nextTotal = Math.round((subtotal + quoteRecord.amount) * 100) / 100;
+        const nextBreakdown = {
+            ...(target.deliveryBreakdown || {}),
+            charge: quoteRecord.amount,
+            totalDeliveryCharge: quoteRecord.amount,
+            isQuotePending: false,
+            quoteStatus: 'confirmed',
+            courierQuote: quoteRecord,
+            reason: `Confirmed courier quote: ₹${quoteRecord.amount}`
+        };
+
+        await dbUpdate(dbRef(`orders/${orderId}`), {
+            courierQuote: quoteRecord,
+            quoteStatus: 'confirmed',
+            deliveryCharge: quoteRecord.amount,
+            total: nextTotal,
+            status: target.status === 'Quote Pending' ? 'Quote Confirmed' : target.status,
+            deliveryBreakdown: nextBreakdown
+        });
+
+        await logActivity(
+            'COURIER_QUOTE_CONFIRMED',
+            `Confirmed courier quote ₹${quoteRecord.amount} for ${orderId}`,
+            orderId
+        );
+        return quoteRecord;
+    };
+
+    const verifyOrder = async (orderId) => {
+        await dbUpdate(dbRef(`orders/${orderId}`), { status: 'Verified' });
+        await logActivity('ORDER_VERIFIED', `Order verified`, orderId);
     };
 
     // --- QR Code State ---
     const [qrCode, setQrCode] = useState(null);
 
     useEffect(() => {
-        const qrRef = ref(db, 'upiQrCode');
-        const unsubscribe = onValue(qrRef, (snapshot) => {
+        const qrRef = dbRef('upiQrCode');
+        const unsubscribe = dbOnValue(qrRef, (snapshot) => {
             const data = snapshot.val();
             setQrCode(data || null);
         });
         return () => unsubscribe();
     }, []);
 
-    const updateQrCode = (newQrUrl) => {
-        set(ref(db, 'upiQrCode'), newQrUrl);
-        logActivity('QR_UPDATED', 'UPI QR Code updated');
+    const updateQrCode = async (newQrUrl) => {
+        await dbSet(dbRef('upiQrCode'), newQrUrl);
+        await logActivity('QR_UPDATED', 'UPI QR Code updated');
     };
 
     // --- Categories State ---
     const [categories, setCategories] = useState([]);
 
     useEffect(() => {
-        const categoriesRef = ref(db, 'categories');
-        const unsubscribe = onValue(categoriesRef, (snapshot) => {
+        const categoriesRef = dbRef('categories');
+        const unsubscribe = dbOnValue(categoriesRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
-                const list = Object.values(data).map(c => ({
+                const list = Object.values(data).map((c) => ({
                     ...c,
                     store: c.store || resolveCategoryStore(c)
                 }));
                 setCategories(list);
             } else {
-                // Seed default categories if empty
                 const defaultCategories = [
-                    { id: 'cat1', name: 'Necklaces' },
-                    { id: 'cat2', name: 'Earrings' },
-                    { id: 'cat3', name: 'Bracelets' },
-                    { id: 'cat4', name: 'Rings' },
-                    { id: 'cat5', name: 'Sets' }
+                    { id: 'cat1', name: 'Necklace Sets', store: 'jewels' },
+                    { id: 'cat2', name: 'Earrings', store: 'jewels' },
+                    { id: 'cat3', name: 'Bracelets', store: 'jewels' },
+                    { id: 'cat4', name: 'Silk Sarees', store: 'drapes' },
+                    { id: 'cat5', name: 'Cotton Sarees', store: 'drapes' }
                 ];
-                defaultCategories.forEach(cat => {
-                    set(ref(db, `categories/${cat.id}`), cat);
+                defaultCategories.forEach((cat) => {
+                    dbSet(dbRef(`categories/${cat.id}`), cat).catch(() => {});
                 });
             }
         });
         return () => unsubscribe();
     }, []);
 
-    const addCategory = (nameOrObj, maybeStore) => {
-        const newCatRef = push(ref(db, 'categories'));
+    const addCategory = async (nameOrObj, maybeStore) => {
+        const newCatRef = dbPush(dbRef('categories'));
         const name = typeof nameOrObj === 'object' ? nameOrObj.name : nameOrObj;
         const store = typeof nameOrObj === 'object' ? nameOrObj.store : (maybeStore || 'jewels');
         const newCat = { id: newCatRef.key, name, store };
-        set(newCatRef, newCat);
-        logActivity('CATEGORY_ADDED', `Added category: ${name}`);
+        await dbSet(newCatRef, newCat);
+        await logActivity('CATEGORY_ADDED', `Added category: ${name}`);
     };
 
-    const deleteCategory = (id) => {
-        const cat = categories.find(c => c.id === id);
-        remove(ref(db, `categories/${id}`));
-        logActivity('CATEGORY_DELETED', `Deleted category: ${cat ? cat.name : id}`);
+    const deleteCategory = async (id) => {
+        const cat = categories.find((c) => c.id === id);
+        await dbRemove(dbRef(`categories/${id}`));
+        await logActivity('CATEGORY_DELETED', `Deleted category: ${cat ? cat.name : id}`);
     };
 
     // --- Social Links State ---
     const [socialLinks, setSocialLinks] = useState({ whatsapp: '', instagram: '' });
 
     useEffect(() => {
-        const socialRef = ref(db, 'socialLinks');
-        const unsubscribe = onValue(socialRef, (snapshot) => {
+        const socialRef = dbRef('socialLinks');
+        const unsubscribe = dbOnValue(socialRef, (snapshot) => {
             const data = snapshot.val();
-            if (data) {
-                setSocialLinks(data);
-            }
+            if (data) setSocialLinks(data);
         });
         return () => unsubscribe();
     }, []);
 
-    const updateSocialLinks = (links) => {
-        set(ref(db, 'socialLinks'), links);
-        logActivity('SOCIAL_UPDATED', 'Updated social media links');
+    const updateSocialLinks = async (links) => {
+        await dbSet(dbRef('socialLinks'), links);
+        await logActivity('SOCIAL_UPDATED', 'Updated social media links');
     };
 
     // --- Invoice Settings State ---
@@ -321,19 +520,17 @@ export const AdminProvider = ({ children }) => {
     });
 
     useEffect(() => {
-        const invoiceRef = ref(db, 'invoiceSettings');
-        const unsubscribe = onValue(invoiceRef, (snapshot) => {
+        const invoiceRef = dbRef('invoiceSettings');
+        const unsubscribe = dbOnValue(invoiceRef, (snapshot) => {
             const data = snapshot.val();
-            if (data) {
-                setInvoiceSettings(data);
-            }
+            if (data) setInvoiceSettings(data);
         });
         return () => unsubscribe();
     }, []);
 
-    const updateInvoiceSettings = (settings) => {
-        set(ref(db, 'invoiceSettings'), settings);
-        logActivity('INVOICE_SETTINGS_UPDATED', 'Updated invoice details');
+    const updateInvoiceSettings = async (settings) => {
+        await dbSet(dbRef('invoiceSettings'), settings);
+        await logActivity('INVOICE_SETTINGS_UPDATED', 'Updated invoice details');
     };
 
     // --- Contact Page Settings ---
@@ -342,31 +539,29 @@ export const AdminProvider = ({ children }) => {
         email: 'hello@narayanisnila.com',
         phone: '+91-98765-43210',
         address: 'Parsn Karthik Apts, Vadapalani, Chennai - 600026',
-        mapSrc: 'https://maps.google.com/maps?q=Parsn%20Karthik%20Apartments%2C%20Vadapalani%2C%20Chennai&t=&z=15&ie=UTF8&iwloc=&output=embed'
+        mapSrc: ''
     });
 
     useEffect(() => {
-        const contactRef = ref(db, 'contactSettings');
-        const unsubscribe = onValue(contactRef, (snapshot) => {
+        const contactRef = dbRef('contactSettings');
+        const unsubscribe = dbOnValue(contactRef, (snapshot) => {
             const data = snapshot.val();
-            if (data) {
-                setContactSettings(data);
-            }
+            if (data) setContactSettings(data);
         });
         return () => unsubscribe();
     }, []);
 
-    const updateContactSettings = (settings) => {
-        set(ref(db, 'contactSettings'), settings);
-        logActivity('CONTACT_SETTINGS_UPDATED', 'Updated contact page details');
+    const updateContactSettings = async (settings) => {
+        await dbSet(dbRef('contactSettings'), settings);
+        await logActivity('CONTACT_SETTINGS_UPDATED', 'Updated contact page details');
     };
 
     // --- Messages State ---
     const [messages, setMessages] = useState([]);
 
     useEffect(() => {
-        const messagesRef = ref(db, 'messages');
-        const unsubscribe = onValue(messagesRef, (snapshot) => {
+        const messagesRef = dbRef('messages');
+        const unsubscribe = dbOnValue(messagesRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
                 const msgsArray = Object.values(data).sort((a, b) =>
@@ -380,44 +575,12 @@ export const AdminProvider = ({ children }) => {
         return () => unsubscribe();
     }, []);
 
-
-    // --- Delivery Settings State ---
-    const [deliverySettings, setDeliverySettings] = useState(INITIAL_DELIVERY_SETTINGS);
-
-    useEffect(() => {
-        const deliveryRef = ref(db, 'deliverySettings');
-        const unsubscribe = onValue(deliveryRef, (snapshot) => {
-            const data = snapshot.val();
-            if (data) {
-                setDeliverySettings(data);
-            } else {
-                set(deliveryRef, INITIAL_DELIVERY_SETTINGS);
-                setDeliverySettings(INITIAL_DELIVERY_SETTINGS);
-            }
-        });
-        return () => unsubscribe();
-    }, []);
-
-    const updateDeliverySettings = (newSettings) => {
-        if (!isAuthenticated) {
-            console.error('Unauthorized attempt to update delivery settings');
-            throw new Error('Unauthorized: Only logged in Super Admin can update delivery settings');
-        }
-        const validation = validateDeliverySettings(newSettings);
-        if (!validation.isValid) {
-            console.error('Invalid delivery settings:', validation.error);
-            throw new Error(validation.error);
-        }
-        set(ref(db, 'deliverySettings'), newSettings);
-        logActivity('DELIVERY_SETTINGS_UPDATED', 'Updated state-wise and quantity delivery settings');
-    };
-
     // --- Store Watermark Settings State ---
     const [storeWatermarks, setStoreWatermarks] = useState(DEFAULT_STORE_WATERMARKS);
 
     useEffect(() => {
-        const watermarkRef = ref(db, 'storeWatermarks');
-        const unsubscribe = onValue(watermarkRef, (snapshot) => {
+        const watermarkRef = dbRef('storeWatermarks');
+        const unsubscribe = dbOnValue(watermarkRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
                 setStoreWatermarks(data);
@@ -428,39 +591,12 @@ export const AdminProvider = ({ children }) => {
         return () => unsubscribe();
     }, []);
 
-    const updateStoreWatermarks = (newWatermarks) => {
-        set(ref(db, 'storeWatermarks'), newWatermarks);
-        logActivity('STORE_WATERMARKS_UPDATED', 'Updated store background watermark settings');
+    const updateStoreWatermarks = async (newWatermarks) => {
+        await dbSet(dbRef('storeWatermarks'), newWatermarks);
+        await logActivity('STORE_WATERMARKS_UPDATED', 'Updated store background watermark settings');
     };
 
     // --- Promotions / Promo Bar State ---
-    const DEFAULT_PROMOTIONS = [
-        {
-            id: 'promo-1',
-            text: '✨ Flat 20% OFF on all Temple & Antique Jewellery | Use Code: NILA20',
-            badge: '⚡ FLASH DEAL',
-            link: '',
-            isActive: true,
-            createdAt: new Date().toISOString()
-        },
-        {
-            id: 'promo-2',
-            text: '🚚 Free Insured Express Delivery across India on all orders above ₹499',
-            badge: '🚚 FREE DELIVERY',
-            link: '',
-            isActive: true,
-            createdAt: new Date().toISOString()
-        },
-        {
-            id: 'promo-3',
-            text: '💎 Handcrafted 925 Silver & Gold Curations | New Collection Live Now',
-            badge: '🔥 SPECIAL OFFER',
-            link: '',
-            isActive: true,
-            createdAt: new Date().toISOString()
-        }
-    ];
-
     const [promotions, setPromotions] = useState(DEFAULT_PROMOTIONS);
     const [promoSettings, setPromoSettings] = useState({
         isEnabled: true,
@@ -468,23 +604,22 @@ export const AdminProvider = ({ children }) => {
     });
 
     useEffect(() => {
-        const promoRef = ref(db, 'promotions');
-        const unsubscribe = onValue(promoRef, (snapshot) => {
+        const promoRef = dbRef('promotions');
+        const unsubscribe = dbOnValue(promoRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
-                const promoList = Object.keys(data).map(key => ({
+                const promoList = Object.keys(data).map((key) => ({
                     id: key,
                     ...data[key]
                 })).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
                 setPromotions(promoList);
             } else {
-                // Initialize default promotions if node doesn't exist
                 const initialObj = {};
-                DEFAULT_PROMOTIONS.forEach(p => {
-                    const newKey = push(ref(db, 'promotions')).key || p.id;
+                DEFAULT_PROMOTIONS.forEach((p) => {
+                    const newKey = dbPush(dbRef('promotions')).key || p.id;
                     initialObj[newKey] = { ...p, id: newKey };
                 });
-                set(ref(db, 'promotions'), initialObj);
+                dbSet(dbRef('promotions'), initialObj).catch(() => {});
                 setPromotions(Object.values(initialObj));
             }
         });
@@ -492,48 +627,48 @@ export const AdminProvider = ({ children }) => {
     }, []);
 
     useEffect(() => {
-        const settingsRef = ref(db, 'promoSettings');
-        const unsubscribe = onValue(settingsRef, (snapshot) => {
+        const settingsRef = dbRef('promoSettings');
+        const unsubscribe = dbOnValue(settingsRef, (snapshot) => {
             const data = snapshot.val();
             if (data) {
                 setPromoSettings(data);
             } else {
-                set(settingsRef, { isEnabled: true, speed: 4000 });
+                dbSet(settingsRef, { isEnabled: true, speed: 4000 }).catch(() => {});
             }
         });
         return () => unsubscribe();
     }, []);
 
-    const addPromotion = (promo) => {
-        const newRef = push(ref(db, 'promotions'));
+    const addPromotion = async (promo) => {
+        const newRef = dbPush(dbRef('promotions'));
         const newPromo = {
             ...promo,
             id: newRef.key,
             createdAt: new Date().toISOString()
         };
-        set(newRef, newPromo);
-        logActivity('PROMOTION_ADDED', `Added promo: "${(promo.text || '').slice(0, 30)}..."`);
+        await dbSet(newRef, newPromo);
+        await logActivity('PROMOTION_ADDED', `Added promo: "${(promo.text || '').slice(0, 30)}..."`);
         return newRef.key;
     };
 
-    const updatePromotion = (id, updatedData) => {
-        update(ref(db, `promotions/${id}`), updatedData);
-        logActivity('PROMOTION_UPDATED', `Updated promotion ${id}`);
+    const updatePromotion = async (id, updatedData) => {
+        await dbUpdate(dbRef(`promotions/${id}`), updatedData);
+        await logActivity('PROMOTION_UPDATED', `Updated promotion ${id}`);
     };
 
-    const deletePromotion = (id) => {
-        remove(ref(db, `promotions/${id}`));
-        logActivity('PROMOTION_DELETED', `Deleted promotion ${id}`);
+    const deletePromotion = async (id) => {
+        await dbRemove(dbRef(`promotions/${id}`));
+        await logActivity('PROMOTION_DELETED', `Deleted promotion ${id}`);
     };
 
-    const togglePromotionActive = (id, currentStatus) => {
-        update(ref(db, `promotions/${id}`), { isActive: !currentStatus });
-        logActivity('PROMOTION_TOGGLED', `Set promotion ${id} to ${!currentStatus ? 'Active' : 'Paused'}`);
+    const togglePromotionActive = async (id, currentStatus) => {
+        await dbUpdate(dbRef(`promotions/${id}`), { isActive: !currentStatus });
+        await logActivity('PROMOTION_TOGGLED', `Set promotion ${id} to ${!currentStatus ? 'Active' : 'Paused'}`);
     };
 
-    const updatePromoSettings = (settings) => {
-        set(ref(db, 'promoSettings'), settings);
-        logActivity('PROMO_SETTINGS_UPDATED', `Updated promo bar settings`);
+    const updatePromoSettings = async (settings) => {
+        await dbSet(dbRef('promoSettings'), settings);
+        await logActivity('PROMO_SETTINGS_UPDATED', 'Updated promo bar settings');
     };
 
     return (
@@ -544,12 +679,17 @@ export const AdminProvider = ({ children }) => {
             logout,
             updateAdminCredentials,
             products,
+            productsLoading,
+            productsError,
+            reloadProducts: loadProductsSubscription,
             addProduct,
             updateProduct,
+            inlineUpdateProductPrice,
             deleteProduct,
             bulkUpdateProductsStore,
             orders,
             addOrder,
+            updateOrderQuote,
             verifyOrder,
             qrCode,
             updateQrCode,

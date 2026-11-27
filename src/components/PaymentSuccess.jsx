@@ -8,15 +8,16 @@ const PaymentSuccess = ({ onClose, order }) => {
         <img src={logo} alt="Narayani Nila Gallery" className="success-logo" />
       </div>
 
-      <h2>Order Received!</h2>
+      <h2>{order?.status === 'Quote Pending' ? 'Courier Quote Requested!' : 'Order Received!'}</h2>
 
       <div className="message-box">
         <p className="main-msg">
           Thank you for shopping at Narayani Nila Gallery.
         </p>
         <p className="sub-msg">
-          Your order has been received. Our team will verify your payment shortly.
-          Once verified, we will contact you with confirmation.
+          {order?.status === 'Quote Pending'
+            ? 'Your order draft has been saved. Our team will confirm the actual courier charge for your destination before requesting payment.'
+            : 'Your order has been received. Our team will verify your payment shortly. Once verified, we will contact you with confirmation.'}
         </p>
       </div>
 
@@ -25,10 +26,18 @@ const PaymentSuccess = ({ onClose, order }) => {
         {order?.subtotal !== undefined && (
           <p>Items Subtotal: <strong>₹{Number(order.subtotal).toFixed(2)}</strong></p>
         )}
-        {order?.deliveryCharge !== undefined && (
-          <p>Delivery Charges: <strong>{Number(order.deliveryCharge) === 0 ? 'FREE' : `₹${Number(order.deliveryCharge).toFixed(2)}`}</strong></p>
-        )}
-        <p>Total: <strong>₹{order?.total?.toFixed(2)}</strong></p>
+        <p>
+          Delivery Charges:{' '}
+          <strong>
+            {order?.deliveryCharge === null || order?.status === 'Quote Pending'
+              ? 'Courier charge pending confirmation'
+              : (Number(order?.deliveryCharge) === 0 ? 'FREE' : `₹${Number(order?.deliveryCharge || 0).toFixed(2)}`)}
+          </strong>
+        </p>
+        <p>
+          {order?.status === 'Quote Pending' ? 'Merchandise Total (Pending Quote):' : 'Total:'}{' '}
+          <strong>₹{Number(order?.total || 0).toFixed(2)}</strong>
+        </p>
       </div>
 
       <button className="close-btn" onClick={onClose}>

@@ -1,7 +1,11 @@
 import React, { useState, useMemo } from 'react';
 import { useCart } from '../context/CartContext';
 import { useAdmin } from '../context/AdminContext';
-import { INDIAN_STATES_AND_UTS, calculateDeliveryCharge } from '../utils/deliveryUtils';
+import {
+  INDIAN_STATES_AND_UTS,
+  calculateDeliveryCharge,
+  formatCustomerShippingSummary
+} from '../utils/deliveryUtils';
 import upiQrPlaceholder from '../assets/upi-qr-placeholder.png';
 
 const CheckoutForm = ({ onCancel, onSuccess }) => {
@@ -24,13 +28,48 @@ const CheckoutForm = ({ onCancel, onSuccess }) => {
     return calculateDeliveryCharge(formData.state, cartTotal, deliverySettings, cartItems);
   }, [formData.state, cartTotal, deliverySettings, cartItems]);
 
-  const deliveryCharge = deliveryInfo.charge;
-  const grandTotal = cartTotal + deliveryCharge;
+  const isQuotePending = Boolean(deliveryInfo.isQuotePending);
+  const deliveryCharge = isQuotePending ? null : deliveryInfo.charge;
+  const grandTotal = isQuotePending ? cartTotal : (cartTotal + (deliveryCharge || 0));
+  const shippingSummaryText = useMemo(
+    () => formatCustomerShippingSummary(deliverySettings),
+    [deliverySettings]
+  );
 
-  const handleDetailsSubmit = (e) => {
+  const handleDetailsSubmit = async (e) => {
     e.preventDefault();
     if (!formData.name.trim() || !formData.phone.trim() || !formData.address.trim() || !formData.state) {
       alert('Please fill in all required fields (Name, Phone, Street Address, and State)');
+      return;
+    }
+    if (isQuotePending) {
+      setIsProcessing(true);
+      try {
+        const fullAddress = `${formData.address.trim()}${formData.city ? ', ' + formData.city.trim() : ''}, ${formData.state}${formData.pincode ? ' - ' + formData.pincode.trim() : ''}`;
+        const quoteOrder = await addOrder({
+          customer: {
+            name: formData.name.trim(),
+            email: formData.email.trim(),
+            phone: formData.phone.trim(),
+            address: fullAddress,
+            streetAddress: formData.address.trim(),
+            city: formData.city.trim(),
+            state: formData.state,
+            pincode: formData.pincode.trim()
+          },
+          items: [...cartItems],
+          subtotal: cartTotal,
+          deliveryCharge: null,
+          shippingState: formData.state,
+          total: cartTotal
+        });
+        clearCart();
+        onSuccess(quoteOrder);
+      } catch (err) {
+        alert(err?.message || 'Could not submit courier quote request. Please try again.');
+      } finally {
+        setIsProcessing(false);
+      }
       return;
     }
     setStep(2);
@@ -38,35 +77,37 @@ const CheckoutForm = ({ onCancel, onSuccess }) => {
 
   const handlePaymentConfirm = async () => {
     setIsProcessing(true);
-    // Simulate payment verification delay
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    try {
+      await new Promise(resolve => setTimeout(resolve, 600));
 
-    const fullAddress = `${formData.address.trim()}${formData.city ? ', ' + formData.city.trim() : ''}, ${formData.state}${formData.pincode ? ' - ' + formData.pincode.trim() : ''}`;
+      const fullAddress = `${formData.address.trim()}${formData.city ? ', ' + formData.city.trim() : ''}, ${formData.state}${formData.pincode ? ' - ' + formData.pincode.trim() : ''}`;
 
-    const orderDetails = {
-      customer: {
-        name: formData.name.trim(),
-        email: formData.email.trim(),
-        phone: formData.phone.trim(),
-        address: fullAddress,
-        streetAddress: formData.address.trim(),
-        city: formData.city.trim(),
-        state: formData.state,
-        pincode: formData.pincode.trim()
-      },
-      items: [...cartItems],
-      subtotal: cartTotal,
-      deliveryCharge: deliveryCharge,
-      shippingState: formData.state,
-      total: grandTotal
-    };
+      const orderDetails = {
+        customer: {
+          name: formData.name.trim(),
+          email: formData.email.trim(),
+          phone: formData.phone.trim(),
+          address: fullAddress,
+          streetAddress: formData.address.trim(),
+          city: formData.city.trim(),
+          state: formData.state,
+          pincode: formData.pincode.trim()
+        },
+        items: [...cartItems],
+        subtotal: cartTotal,
+        deliveryCharge: deliveryCharge,
+        shippingState: formData.state,
+        total: grandTotal
+      };
 
-    // Save order to Admin Context
-    const newOrder = addOrder(orderDetails);
-
-    setIsProcessing(false);
-    clearCart();
-    onSuccess(newOrder);
+      const newOrder = await addOrder(orderDetails);
+      clearCart();
+      onSuccess(newOrder);
+    } catch (err) {
+      alert(err?.message || 'Failed to place order. Please try again.');
+    } finally {
+      setIsProcessing(false);
+    }
   };
 
   return (
@@ -86,7 +127,9 @@ const CheckoutForm = ({ onCancel, onSuccess }) => {
         <div className="summary-row delivery-row">
           <span>Delivery Charges:</span>
           <span className={deliveryCharge === 0 ? 'free-tag' : ''}>
-            {deliveryCharge === 0 ? 'FREE' : `₹${deliveryCharge.toFixed(2)}`}
+            {isQuotePending
+              ? 'Courier charge pending confirmation'
+              : (deliveryCharge === 0 ? 'FREE' : `₹${deliveryCharge.toFixed(2)}`)}
           </span>
         </div>
         {deliveryInfo.reason && (
@@ -99,13 +142,15 @@ const CheckoutForm = ({ onCancel, onSuccess }) => {
         )}
         {!deliveryInfo.isFree && (
           <div className="delivery-notice-sub">
-            🚚 Free delivery on orders ₹5,000 and above for Narayani Gallery & ₹10,000 and above for Signature Sarees.
+            🚚 {shippingSummaryText}
           </div>
         )}
         <div className="summary-divider"></div>
         <div className="summary-row total-row">
-          <span>Total Amount:</span>
-          <span className="total-price">₹{grandTotal.toFixed(2)}</span>
+          <span>{isQuotePending ? 'Merchandise Subtotal (Final Total Pending Quote):' : 'Total Amount:'}</span>
+          <span className="total-price">
+            {isQuotePending ? `₹${cartTotal.toFixed(2)} + Courier Quote` : `₹${grandTotal.toFixed(2)}`}
+          </span>
         </div>
         {cartItems.reduce((acc, item) => acc + ((item.basePrice || item.price) - item.price) * item.quantity, 0) > 0 && (
           <p className="savings-text">
@@ -196,11 +241,13 @@ const CheckoutForm = ({ onCancel, onSuccess }) => {
                 </option>
               ))}
             </select>
-            <span className="form-hint">Delivery charges applicable. Free delivery on orders ₹5,000 and above for Narayani Gallery and ₹10,000 and above for Signature Sarees.</span>
+            <span className="form-hint">{shippingSummaryText}</span>
           </div>
 
-          <button type="submit" className="pay-btn">
-            Proceed to Payment (₹{grandTotal.toFixed(2)})
+          <button type="submit" className="pay-btn" disabled={isProcessing}>
+            {isQuotePending
+              ? (isProcessing ? 'Submitting Request...' : `Request Courier Quote (Subtotal ₹${cartTotal.toFixed(2)})`)
+              : `Proceed to Payment (₹${grandTotal.toFixed(2)})`}
           </button>
         </form>
       ) : (

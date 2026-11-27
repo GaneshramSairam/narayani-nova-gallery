@@ -492,6 +492,7 @@ const ProtectedRoute = ({ children }) => {
 
 import IntroReveal from './components/IntroReveal';
 import ErrorBoundary from './components/ErrorBoundary';
+import DevModeBanner from './components/DevModeBanner';
 
 function App() {
   return (
@@ -499,6 +500,7 @@ function App() {
       <AdminProvider>
         <CartProvider>
           <ErrorBoundary>
+            <DevModeBanner />
             <Routes>
               <Route path="/" element={<StoreLayout />} />
               <Route path="/admin" element={<AdminLogin />} />

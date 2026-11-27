@@ -182,17 +182,28 @@ export const generateInvoice = async (order, invoiceSettings = {}) => {
     yPos += 6;
 
     // Delivery Charge line (if recorded or present)
-    if (order.deliveryCharge !== undefined) {
+    if (order.deliveryCharge === null || order.status === 'Quote Pending') {
+        doc.text('Delivery Charges: Courier charge pending confirmation', 185, yPos, { align: 'right' });
+        yPos += 6;
+    } else if (order.deliveryCharge !== undefined) {
         const delCharge = Number(order.deliveryCharge) || 0;
         const delText = delCharge === 0 ? 'FREE' : `Rs. ${delCharge.toFixed(2)}`;
         doc.text(`Delivery Charges: ${delText}`, 185, yPos, { align: 'right' });
         yPos += 6;
     }
 
+    if (order.deliveryBreakdown?.reason) {
+        doc.setFontSize(8);
+        doc.setTextColor(110, 110, 110);
+        doc.text(`Shipping Rule: ${order.deliveryBreakdown.reason}`, 185, yPos, { align: 'right' });
+        yPos += 6;
+        doc.setFontSize(10);
+    }
+
     doc.setFont('times', 'bold');
     doc.setFontSize(14);
     doc.setTextColor(76, 11, 13); // Deep Wine
-    doc.text("TOTAL PAID", 135, yPos, { align: 'right' });
+    doc.text(order.status === 'Quote Pending' ? "SUBTOTAL (PENDING QUOTE)" : "TOTAL PAID", 135, yPos, { align: 'right' });
 
     doc.setFontSize(16);
     doc.setTextColor(212, 175, 55); // Gold

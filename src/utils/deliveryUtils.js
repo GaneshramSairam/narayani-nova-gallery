@@ -1,4 +1,5 @@
 import { resolveProductStore } from './storeConstants.js';
+
 // Canonical list of all 28 Indian States and 8 Union Territories
 export const INDIAN_STATES_AND_UTS = [
     // 28 States
@@ -53,6 +54,7 @@ const STATE_ALIAS_MAP = {
     "karnataka": "Karnataka",
     "ap": "Andhra Pradesh",
     "andhra": "Andhra Pradesh",
+    "andhra pradesh": "Andhra Pradesh",
     "ts": "Telangana",
     "telangana": "Telangana",
     "mh": "Maharashtra",
@@ -138,61 +140,120 @@ const STATE_ALIAS_MAP = {
  */
 export const normalizeIndianState = (rawState) => {
     if (!rawState || typeof rawState !== 'string') return '';
-    const clean = rawState.trim().toLowerCase().replace(/[^a-z0-9& ]/g, '');
+    const clean = rawState.trim().toLowerCase().replace(/[^a-z0-9& ]/g, '').replace(/\s+/g, ' ');
 
-    // Direct alias check
     if (STATE_ALIAS_MAP[clean]) {
         return STATE_ALIAS_MAP[clean];
     }
 
-    // Exact case-insensitive match against canonical list
     const exactMatch = INDIAN_STATES_AND_UTS.find(
-        s => s.toLowerCase() === clean
+        (s) => s.toLowerCase() === clean
     );
     if (exactMatch) return exactMatch;
 
-    // Substring or fuzzy check
     const partialMatch = INDIAN_STATES_AND_UTS.find(
-        s => clean.includes(s.toLowerCase()) || s.toLowerCase().includes(clean)
+        (s) => clean.includes(s.toLowerCase()) || s.toLowerCase().includes(clean)
     );
     if (partialMatch) return partialMatch;
 
-    // Return original trimmed if unrecognized
     return rawState.trim();
+};
+
+export const INITIAL_SAREE_TIER_CONFIG = {
+    isEnabled: true,
+    flatThreshold: 4,
+    inactiveFallback: 'courier_quote', // 'courier_quote' | 'default_rate'
+    stateRules: {
+        "Tamil Nadu": { isActive: true, perSareeRate: 30, flatTotal: 100 },
+        "Kerala": { isActive: true, perSareeRate: 50, flatTotal: 120 },
+        "Karnataka": { isActive: true, perSareeRate: 50, flatTotal: 120 },
+        "Andhra Pradesh": { isActive: true, perSareeRate: 80, flatTotal: 150 }
+    }
+};
+
+export const getSareeTierLabels = (flatThreshold = 4) => {
+    const t = Math.max(2, parseInt(flatThreshold, 10) || 4);
+    return {
+        perSareeLabel: t === 2 ? '1 saree' : `1 to ${t - 1} per saree`,
+        flatTotalLabel: `${t} or more flat`
+    };
 };
 
 /**
  * Validates delivery settings for Super Admin configuration.
- * Enforces positive integer block sizes, non-negative charges, and checks required fields before enabling.
  */
 export const validateDeliverySettings = (settings) => {
     if (!settings || typeof settings !== 'object') {
         return { isValid: false, error: 'Invalid delivery settings object.' };
     }
 
-    // Default rate validation
     if (settings.defaultRate !== undefined && settings.defaultRate !== null && settings.defaultRate !== '') {
         const def = Number(settings.defaultRate);
-        if (isNaN(def) || def < 0) {
+        if (!Number.isFinite(def) || def < 0) {
             return { isValid: false, error: 'Default delivery rate must be a non-negative amount (₹0 or higher).' };
         }
     }
 
-    // Free delivery thresholds validation
     if (settings.jewelsFreeDeliveryThreshold !== undefined && settings.jewelsFreeDeliveryThreshold !== null && settings.jewelsFreeDeliveryThreshold !== '') {
         const jt = Number(settings.jewelsFreeDeliveryThreshold);
-        if (isNaN(jt) || jt < 0) {
+        if (!Number.isFinite(jt) || jt < 0) {
             return { isValid: false, error: 'Jewellery free delivery threshold must be a non-negative amount.' };
         }
     }
     if (settings.drapesFreeDeliveryThreshold !== undefined && settings.drapesFreeDeliveryThreshold !== null && settings.drapesFreeDeliveryThreshold !== '') {
         const dt = Number(settings.drapesFreeDeliveryThreshold);
-        if (isNaN(dt) || dt < 0) {
+        if (!Number.isFinite(dt) || dt < 0) {
             return { isValid: false, error: 'Saree free delivery threshold must be a non-negative amount.' };
         }
     }
 
-    // Signature Sarees Quantity Delivery Settings Validation
+    // Validate sareeTierConfig when present
+    if (settings.sareeTierConfig) {
+        const stc = settings.sareeTierConfig;
+        const t = Number(stc.flatThreshold);
+        if (!Number.isInteger(t) || t < 2) {
+            return {
+                isValid: false,
+                error: 'Saree flat-rate threshold must be a whole number of at least 2.'
+            };
+        }
+        if (stc.stateRules && typeof stc.stateRules === 'object') {
+            const seenCanonical = new Set();
+            for (const [rawKey, rule] of Object.entries(stc.stateRules)) {
+                const canonical = normalizeIndianState(rawKey);
+                if (!INDIAN_STATES_AND_UTS.includes(canonical)) {
+                    return {
+                        isValid: false,
+                        error: `State "${rawKey}" is not a recognized Indian State or Union Territory.`
+                    };
+                }
+                if (seenCanonical.has(canonical)) {
+                    return {
+                        isValid: false,
+                        error: `Duplicate state rule detected for "${canonical}".`
+                    };
+                }
+                seenCanonical.add(canonical);
+
+                const perRate = Number(rule?.perSareeRate);
+                const flat = Number(rule?.flatTotal);
+                if (!Number.isFinite(perRate) || perRate < 0) {
+                    return {
+                        isValid: false,
+                        error: `Per-saree rate for ${canonical} must be a non-negative number.`
+                    };
+                }
+                if (!Number.isFinite(flat) || flat < 0) {
+                    return {
+                        isValid: false,
+                        error: `Flat total for ${canonical} must be a non-negative number.`
+                    };
+                }
+            }
+        }
+    }
+
+    // Signature Sarees Quantity Delivery Settings Validation (legacy_block mode)
     const sq = settings.sareeQuantityDelivery;
     if (sq) {
         if (sq.blockSize !== undefined && sq.blockSize !== null && sq.blockSize !== '') {
@@ -223,18 +284,6 @@ export const validateDeliverySettings = (settings) => {
                 isValid: false,
                 error: 'Additional delivery charge per saree block must be configured before enabling quantity delivery.'
             };
-        }
-
-        // When enabling, ensure both are valid
-        if (sq.isEnabled) {
-            const bs = Number(sq.blockSize);
-            const cp = Number(sq.chargePerBlock);
-            if (!Number.isInteger(bs) || bs <= 0 || isNaN(cp) || cp < 0) {
-                return {
-                    isValid: false,
-                    error: 'Valid sarees per block (> 0) and additional charge (>= 0) are required to enable Signature Sarees quantity delivery.'
-                };
-            }
         }
     }
 
@@ -270,18 +319,6 @@ export const validateDeliverySettings = (settings) => {
                 error: 'Additional delivery charge per jewellery block must be configured before enabling quantity delivery.'
             };
         }
-
-        // When enabling, ensure both are valid
-        if (jq.isEnabled) {
-            const bs = Number(jq.blockSize);
-            const cp = Number(jq.chargePerBlock);
-            if (!Number.isInteger(bs) || bs <= 0 || isNaN(cp) || cp < 0) {
-                return {
-                    isValid: false,
-                    error: 'Valid jewellery units per block (> 0) and additional charge (>= 0) are required to enable Narayani Gallery quantity delivery.'
-                };
-            }
-        }
     }
 
     // State rates validation
@@ -299,53 +336,18 @@ export const validateDeliverySettings = (settings) => {
     return { isValid: true };
 };
 
-/**
- * Calculates delivery charge based on state base delivery, quantity-based surcharges, and thresholds.
- * - Empty cart: ₹0.
- * - Single base charge applied once per order (including mixed carts).
- * - Saree quantity surcharge applies for blocks after the first.
- * - Jewellery quantity surcharge applies for blocks after the first.
- * - Preserves existing state rates, free delivery thresholds, and default fallback.
- */
-export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySettings = {}, cartItems = []) => {
-    const isEnabled = deliverySettings?.isEnabled !== false;
-    if (!isEnabled) {
-        return {
-            charge: 0,
-            baseCharge: 0,
-            effectiveBaseCharge: 0,
-            isBaseFree: true,
-            isFree: true,
-            reason: 'Delivery charges disabled',
-            tipMessage: '',
-            jewelsSubtotal: 0,
-            drapesSubtotal: 0,
-            sareeCount: 0,
-            sareeBlockSize: 0,
-            sareeAddlBlocks: 0,
-            sareeSurcharge: 0,
-            sareeSurchargeWaived: false,
-            sareeSurchargeEnabled: false,
-            jewelsCount: 0,
-            jewelsBlockSize: 0,
-            jewelsAddlBlocks: 0,
-            jewelsSurcharge: 0,
-            jewelsSurchargeWaived: false,
-            jewelsSurchargeEnabled: false
-        };
-    }
-
-    // Calculate product unit quantities and store-specific subtotals
+const summarizeCart = (cartItems, subtotal) => {
     let sareeCount = 0;
     let jewelsCount = 0;
     let sareeSubtotal = 0;
     let jewelsSubtotal = 0;
 
     if (Array.isArray(cartItems) && cartItems.length > 0) {
-        cartItems.forEach(item => {
+        cartItems.forEach((item) => {
             const price = Number(item.price) || 0;
-            const qty = Math.max(1, parseInt(item.quantity, 10) || 1);
+            const qty = Math.max(0, Math.floor(Number(item.quantity) || 0));
             const line = price * qty;
+            // Use canonical product store; do not guess from title if store is provided
             const store = item.store || resolveProductStore(item);
             if (store === 'drapes') {
                 sareeCount += qty;
@@ -359,24 +361,41 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         jewelsSubtotal = Number(subtotal) || 0;
     }
 
-    const totalUnits = sareeCount + jewelsCount;
-    const hasSarees = sareeCount > 0 || sareeSubtotal > 0;
-    const hasJewels = jewelsCount > 0 || jewelsSubtotal > 0;
+    return { sareeCount, jewelsCount, sareeSubtotal, jewelsSubtotal };
+};
 
-    // Empty cart incurs no delivery charges
-    if ((!cartItems || cartItems.length === 0 || totalUnits === 0) && Number(subtotal) === 0) {
+/**
+ * Shared delivery calculation engine used across Admin Preview, Checkout, Order Creation, and Invoices.
+ * Supports:
+ * - 'saree_tier' mode: 1..(t-1) per-saree rate, >= t flat total once, plus manual courier quote for Other states.
+ * - 'legacy_block' mode: existing state base rate + optional block surcharges (backward-compatible default).
+ */
+export const calculateDeliveryCharge = (
+    stateName,
+    subtotal = 0,
+    deliverySettings = {},
+    cartItems = [],
+    courierQuote = null
+) => {
+    const isEnabled = deliverySettings?.isEnabled !== false;
+    if (!isEnabled) {
         return {
             charge: 0,
             baseCharge: 0,
             effectiveBaseCharge: 0,
             isBaseFree: true,
             isFree: true,
-            reason: 'Empty cart',
+            policyMode: deliverySettings?.shippingPolicyMode || 'legacy_block',
+            reason: 'Delivery charges disabled',
             tipMessage: '',
-            state: stateName || '',
+            quoteRequired: false,
+            isQuotePending: false,
+            arithmeticText: 'Delivery disabled: ₹0',
             jewelsSubtotal: 0,
             drapesSubtotal: 0,
             sareeCount: 0,
+            sareeShippingCharge: 0,
+            jewelsShippingCharge: 0,
             sareeBlockSize: 0,
             sareeAddlBlocks: 0,
             sareeSurcharge: 0,
@@ -391,8 +410,224 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         };
     }
 
-    // Determine state base delivery charge
+    const { sareeCount, jewelsCount, sareeSubtotal, jewelsSubtotal } = summarizeCart(cartItems, subtotal);
+    const totalUnits = sareeCount + jewelsCount;
+    const hasSarees = sareeCount > 0 || sareeSubtotal > 0;
+    const hasJewels = jewelsCount > 0 || jewelsSubtotal > 0;
+    const computedSubtotal = (Array.isArray(cartItems) && cartItems.length > 0)
+        ? (sareeSubtotal + jewelsSubtotal)
+        : (Number(subtotal) || 0);
+
+    if ((!cartItems || cartItems.length === 0 || totalUnits === 0) && Number(subtotal) === 0) {
+        return {
+            charge: 0,
+            baseCharge: 0,
+            effectiveBaseCharge: 0,
+            isBaseFree: true,
+            isFree: true,
+            policyMode: deliverySettings?.shippingPolicyMode || 'legacy_block',
+            reason: 'Empty cart',
+            tipMessage: '',
+            state: stateName || '',
+            quoteRequired: false,
+            isQuotePending: false,
+            arithmeticText: 'Empty cart: ₹0',
+            jewelsSubtotal: 0,
+            drapesSubtotal: 0,
+            sareeCount: 0,
+            sareeShippingCharge: 0,
+            jewelsShippingCharge: 0,
+            sareeBlockSize: 0,
+            sareeAddlBlocks: 0,
+            sareeSurcharge: 0,
+            sareeSurchargeWaived: false,
+            sareeSurchargeEnabled: false,
+            jewelsCount: 0,
+            jewelsBlockSize: 0,
+            jewelsAddlBlocks: 0,
+            jewelsSurcharge: 0,
+            jewelsSurchargeWaived: false,
+            jewelsSurchargeEnabled: false
+        };
+    }
+
     const normalizedState = normalizeIndianState(stateName);
+    const policyMode = deliverySettings?.shippingPolicyMode || 'legacy_block';
+
+    const jewelsThreshold = deliverySettings?.jewelsFreeDeliveryThreshold !== undefined
+        ? Number(deliverySettings.jewelsFreeDeliveryThreshold)
+        : 5000;
+    const drapesThreshold = deliverySettings?.drapesFreeDeliveryThreshold !== undefined
+        ? Number(deliverySettings.drapesFreeDeliveryThreshold)
+        : 10000;
+    const globalThreshold = parseFloat(deliverySettings?.freeDeliveryThreshold) || 0;
+
+    const sareeQualifies = hasSarees && drapesThreshold > 0 && sareeSubtotal >= drapesThreshold;
+    const jewelsQualifies = hasJewels && jewelsThreshold > 0 && jewelsSubtotal >= jewelsThreshold;
+    const globalQualifies = globalThreshold > 0 && computedSubtotal >= globalThreshold;
+
+    // --- NEW CONFIGURABLE SAREE TIER POLICY ---
+    if (policyMode === 'saree_tier' && hasSarees) {
+        const stc = {
+            ...INITIAL_SAREE_TIER_CONFIG,
+            ...(deliverySettings?.sareeTierConfig || {})
+        };
+        const t = Math.max(2, parseInt(stc.flatThreshold, 10) || 4);
+        const stateRules = stc.stateRules || {};
+        const matchedRule = stateRules[normalizedState] || null;
+        const policyEnabled = stc.isEnabled !== false;
+
+        let rawSareeShipping = 0;
+        let quoteRequired = false;
+        let isQuotePending = false;
+        let matchedSlab = '';
+        let arithmeticText = '';
+        let fallbackUsed = '';
+
+        if (globalQualifies) {
+            rawSareeShipping = 0;
+            arithmeticText = `Global free delivery threshold (₹${globalThreshold.toLocaleString('en-IN')}) met: ₹0`;
+        } else if (!policyEnabled || !matchedRule || matchedRule.isActive === false) {
+            if (!policyEnabled) {
+                fallbackUsed = 'Saree tier policy disabled';
+            } else if (!matchedRule) {
+                fallbackUsed = 'Other states (no configured saree rule)';
+            } else {
+                fallbackUsed = 'State rule inactive';
+            }
+
+            if (stc.inactiveFallback === 'default_rate' && policyEnabled) {
+                const defRate = Math.max(0, Number(deliverySettings?.defaultRate) || 100);
+                rawSareeShipping = defRate;
+                matchedSlab = 'Default fallback rate';
+                arithmeticText = `${fallbackUsed} → Default rate ₹${defRate}`;
+            } else {
+                quoteRequired = true;
+                const confirmedAmount = courierQuote && courierQuote.status === 'confirmed' && Number.isFinite(Number(courierQuote.amount))
+                    ? Math.max(0, Number(courierQuote.amount))
+                    : null;
+                if (confirmedAmount !== null) {
+                    rawSareeShipping = confirmedAmount;
+                    isQuotePending = false;
+                    matchedSlab = 'Confirmed courier quote';
+                    arithmeticText = `Confirmed courier quote: ₹${confirmedAmount}`;
+                } else {
+                    rawSareeShipping = null;
+                    isQuotePending = true;
+                    matchedSlab = 'Courier quote required';
+                    arithmeticText = 'Courier charge pending confirmation';
+                }
+            }
+        } else {
+            // Active state rule found
+            if (sareeCount < t) {
+                rawSareeShipping = sareeCount * Number(matchedRule.perSareeRate || 0);
+                matchedSlab = `1 to ${t - 1} per saree`;
+                arithmeticText = `${sareeCount} × ₹${matchedRule.perSareeRate} = ₹${rawSareeShipping}`;
+            } else {
+                rawSareeShipping = Number(matchedRule.flatTotal || 0);
+                matchedSlab = `${t} or more flat`;
+                arithmeticText = `${t}+ sarees flat total = ₹${rawSareeShipping}`;
+            }
+        }
+
+        // Apply saree free-delivery override (only when not pending quote, or if global/saree threshold waives it)
+        let sareeShippingCharge = rawSareeShipping;
+        let sareeSurchargeWaived = false;
+        let freeReason = '';
+        let tipMessage = '';
+
+        if (globalQualifies) {
+            sareeShippingCharge = 0;
+            sareeSurchargeWaived = true;
+            freeReason = `Free delivery on orders for ₹${globalThreshold.toLocaleString('en-IN')} and above!`;
+        } else if (sareeQualifies && !isQuotePending) {
+            sareeShippingCharge = 0;
+            sareeSurchargeWaived = (rawSareeShipping || 0) > 0;
+            freeReason = `Free delivery unlocked on Signature Sarees for ₹${drapesThreshold.toLocaleString('en-IN')} and above!`;
+        } else if (drapesThreshold > 0 && !sareeQualifies && !isQuotePending) {
+            const diff = drapesThreshold - sareeSubtotal;
+            tipMessage = `Add ₹${diff.toFixed(2)} more in Signature Sarees to unlock Free Delivery!`;
+        }
+
+        // Jewellery component in a mixed cart (no duplicate legacy base fee stacked)
+        let jewelsShippingCharge = 0;
+        let jewelsSurchargeWaived = false;
+        const jq = deliverySettings?.jewelsQuantityDelivery || {};
+        const jewelsSurchargeEnabled = Boolean(jq.isEnabled);
+        const jewelsBlockSize = Math.max(1, parseInt(jq.blockSize, 10) || 3);
+        const jewelsChargePerBlock = Math.max(0, Number(jq.chargePerBlock) || 0);
+        let jewelsAddlBlocks = 0;
+        let rawJewelsSurcharge = 0;
+        if (hasJewels && jewelsSurchargeEnabled && jewelsCount > jewelsBlockSize) {
+            jewelsAddlBlocks = Math.ceil((jewelsCount - jewelsBlockSize) / jewelsBlockSize);
+            rawJewelsSurcharge = jewelsAddlBlocks * jewelsChargePerBlock;
+        }
+
+        if (hasJewels) {
+            if (globalQualifies || jewelsQualifies) {
+                jewelsShippingCharge = 0;
+                jewelsSurchargeWaived = rawJewelsSurcharge > 0;
+            } else {
+                jewelsShippingCharge = rawJewelsSurcharge;
+            }
+        }
+
+        const totalCharge = isQuotePending
+            ? null
+            : (Number(sareeShippingCharge || 0) + Number(jewelsShippingCharge || 0));
+
+        return {
+            charge: totalCharge,
+            baseCharge: 0,
+            effectiveBaseCharge: 0,
+            isBaseFree: true,
+            isFree: totalCharge === 0,
+            policyMode: 'saree_tier',
+            state: normalizedState || 'Unspecified',
+            isDefaultState: !matchedRule,
+            matchedRule: matchedRule ? { state: normalizedState, ...matchedRule } : null,
+            matchedSlab,
+            flatThreshold: t,
+            arithmeticText,
+            fallbackUsed,
+            quoteRequired,
+            isQuotePending,
+            courierQuote: courierQuote || null,
+            reason: isQuotePending
+                ? 'Courier charge pending confirmation'
+                : (freeReason || (hasJewels && jewelsShippingCharge > 0
+                    ? `Saree shipping (${arithmeticText}) + Jewellery surcharge (₹${jewelsShippingCharge})`
+                    : arithmeticText)),
+            tipMessage,
+            sareeCount,
+            sareeShippingCharge,
+            rawSareeShipping,
+            sareeBlockSize: 0,
+            sareeAddlBlocks: 0,
+            sareeSurcharge: 0,
+            rawSareeSurcharge: 0,
+            sareeSurchargeWaived,
+            sareeSurchargeEnabled: false,
+            sareeQualifies,
+            jewelsCount,
+            jewelsShippingCharge,
+            jewelsBlockSize: jewelsSurchargeEnabled ? jewelsBlockSize : 0,
+            jewelsAddlBlocks,
+            jewelsSurcharge: jewelsShippingCharge,
+            rawJewelsSurcharge,
+            jewelsSurchargeWaived,
+            jewelsSurchargeEnabled,
+            jewelsChargePerBlock,
+            jewelsQualifies,
+            jewelsSubtotal,
+            drapesSubtotal: sareeSubtotal,
+            jewelsThreshold,
+            drapesThreshold
+        };
+    }
+
+    // --- LEGACY BLOCK MODE (or Jewellery-only order) ---
     const rates = deliverySettings?.stateRates || {};
     const defaultRate = typeof deliverySettings?.defaultRate === 'number'
         ? deliverySettings.defaultRate
@@ -406,16 +641,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         isDefaultState = false;
     }
 
-    // Configurable thresholds
-    const jewelsThreshold = deliverySettings?.jewelsFreeDeliveryThreshold !== undefined
-        ? Number(deliverySettings.jewelsFreeDeliveryThreshold)
-        : 5000;
-    const drapesThreshold = deliverySettings?.drapesFreeDeliveryThreshold !== undefined
-        ? Number(deliverySettings.drapesFreeDeliveryThreshold)
-        : 10000;
-    const globalThreshold = parseFloat(deliverySettings?.freeDeliveryThreshold) || 0;
-
-    // Surcharge configuration
     const sq = deliverySettings?.sareeQuantityDelivery || {};
     const sareeSurchargeEnabled = Boolean(sq.isEnabled);
     const sareeBlockSize = Math.max(1, parseInt(sq.blockSize, 10) || 5);
@@ -440,11 +665,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         rawJewelsSurcharge = jewelsAddlBlocks * jewelsChargePerBlock;
     }
 
-    // Evaluate qualification independently for each store
-    const sareeQualifies = hasSarees && drapesThreshold > 0 && sareeSubtotal >= drapesThreshold;
-    const jewelsQualifies = hasJewels && jewelsThreshold > 0 && jewelsSubtotal >= jewelsThreshold;
-    const globalQualifies = globalThreshold > 0 && Number(subtotal) >= globalThreshold;
-
     let effectiveBaseCharge = rawBaseCharge;
     let sareeSurcharge = rawSareeSurcharge;
     let jewelsSurcharge = rawJewelsSurcharge;
@@ -455,7 +675,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
     let tipMessage = '';
 
     if (globalQualifies) {
-        // Global threshold met: everything free
         effectiveBaseCharge = 0;
         sareeSurcharge = 0;
         jewelsSurcharge = 0;
@@ -464,7 +683,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         isBaseFree = true;
         freeReason = `Free delivery on orders for ₹${globalThreshold.toLocaleString('en-IN')} and above!`;
     } else if (hasSarees && !hasJewels) {
-        // Single-store: Saree-only order
         if (sareeQualifies) {
             effectiveBaseCharge = 0;
             sareeSurcharge = 0;
@@ -480,7 +698,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
             }
         }
     } else if (hasJewels && !hasSarees) {
-        // Single-store: Jewellery-only order
         if (jewelsQualifies) {
             effectiveBaseCharge = 0;
             jewelsSurcharge = 0;
@@ -496,7 +713,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
             }
         }
     } else if (hasSarees && hasJewels) {
-        // Mixed-store order: evaluate each store independently
         if (sareeQualifies && jewelsQualifies) {
             effectiveBaseCharge = 0;
             sareeSurcharge = 0;
@@ -506,7 +722,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
             isBaseFree = true;
             freeReason = `Free delivery unlocked on entire order (Narayani Gallery ₹${jewelsThreshold.toLocaleString('en-IN')} and above & Signature Sarees ₹${drapesThreshold.toLocaleString('en-IN')} and above)!`;
         } else if (sareeQualifies && !jewelsQualifies) {
-            // Only Sarees qualify: waive saree surcharge, retain base charge once + jewels surcharge
             effectiveBaseCharge = rawBaseCharge;
             sareeSurcharge = 0;
             sareeSurchargeWaived = rawSareeSurcharge > 0;
@@ -516,7 +731,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
             const jewelDiff = jewelsThreshold - jewelsSubtotal;
             tipMessage = `Add ₹${jewelDiff.toFixed(2)} more in Narayani Gallery to unlock Free Delivery on entire order!`;
         } else if (!sareeQualifies && jewelsQualifies) {
-            // Only Jewellery qualifies: waive jewels surcharge, retain base charge once + saree surcharge
             effectiveBaseCharge = rawBaseCharge;
             jewelsSurcharge = 0;
             jewelsSurchargeWaived = rawJewelsSurcharge > 0;
@@ -526,7 +740,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
             const sareeDiff = drapesThreshold - sareeSubtotal;
             tipMessage = `Add ₹${sareeDiff.toFixed(2)} more in Signature Sarees to unlock Free Delivery on entire order!`;
         } else {
-            // Neither qualifies: retain base charge once + both surcharges
             effectiveBaseCharge = rawBaseCharge;
             sareeSurcharge = rawSareeSurcharge;
             jewelsSurcharge = rawJewelsSurcharge;
@@ -545,13 +758,16 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         effectiveBaseCharge,
         isBaseFree,
         isFree: totalDeliveryCharge === 0,
+        policyMode,
         state: normalizedState || 'Unspecified',
         isDefaultState,
+        quoteRequired: false,
+        isQuotePending: false,
+        arithmeticText: `Base ₹${effectiveBaseCharge}${sareeSurcharge > 0 ? ` + Saree ₹${sareeSurcharge}` : ''}${jewelsSurcharge > 0 ? ` + Jewel ₹${jewelsSurcharge}` : ''} = ₹${totalDeliveryCharge}`,
         reason: freeReason,
         tipMessage,
-
-        // Saree quantity details
         sareeCount,
+        sareeShippingCharge: sareeSurcharge,
         sareeBlockSize: sareeSurchargeEnabled ? sareeBlockSize : 0,
         sareeAddlBlocks,
         sareeSurcharge,
@@ -560,9 +776,8 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         sareeSurchargeEnabled,
         sareeChargePerBlock,
         sareeQualifies,
-
-        // Jewellery quantity details
         jewelsCount,
+        jewelsShippingCharge: effectiveBaseCharge + jewelsSurcharge,
         jewelsBlockSize: jewelsSurchargeEnabled ? jewelsBlockSize : 0,
         jewelsAddlBlocks,
         jewelsSurcharge,
@@ -571,8 +786,6 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
         jewelsSurchargeEnabled,
         jewelsChargePerBlock,
         jewelsQualifies,
-
-        // Subtotals & Thresholds
         jewelsSubtotal,
         drapesSubtotal: sareeSubtotal,
         jewelsThreshold,
@@ -581,22 +794,42 @@ export const calculateDeliveryCharge = (stateName, subtotal = 0, deliverySetting
 };
 
 /**
- * Default initial state rates and delivery configuration.
- * Independent quantity delivery settings for sarees and jewellery are disabled by default.
+ * Generates customer-facing shipping summary text from active delivery settings.
  */
+export const formatCustomerShippingSummary = (deliverySettings = {}) => {
+    if (deliverySettings?.isEnabled === false) {
+        return 'Delivery charges are currently waived across all orders.';
+    }
+    const mode = deliverySettings?.shippingPolicyMode || 'legacy_block';
+    const jewelsT = Number(deliverySettings?.jewelsFreeDeliveryThreshold ?? 5000);
+    const drapesT = Number(deliverySettings?.drapesFreeDeliveryThreshold ?? 10000);
+    const parts = [];
+    if (mode === 'saree_tier') {
+        const stc = { ...INITIAL_SAREE_TIER_CONFIG, ...(deliverySettings?.sareeTierConfig || {}) };
+        const t = Math.max(2, parseInt(stc.flatThreshold, 10) || 4);
+        const { perSareeLabel, flatTotalLabel } = getSareeTierLabels(t);
+        parts.push(`Saree shipping: ${perSareeLabel} in configured states, ${flatTotalLabel} once for ${t}+ sarees; other states by confirmed courier quote.`);
+    } else {
+        parts.push('State-wise delivery charges apply at checkout.');
+    }
+    if (jewelsT > 0) parts.push(`Free delivery on Narayani Gallery ₹${jewelsT.toLocaleString('en-IN')}+`);
+    if (drapesT > 0) parts.push(`Free delivery on Signature Sarees ₹${drapesT.toLocaleString('en-IN')}+`);
+    return parts.join(' ');
+};
+
 export const INITIAL_DELIVERY_SETTINGS = {
     isEnabled: true,
-    defaultRate: 100, // Explicit default delivery charge for states without a configured rate
-    freeDeliveryThreshold: 0, // Global threshold (0 = disabled)
-    jewelsFreeDeliveryThreshold: 5000, // Free delivery for Jewellery above ₹5,000
-    drapesFreeDeliveryThreshold: 10000, // Free delivery for Sarees above ₹10,000
-    // Signature Sarees Quantity-based Delivery (independent, disabled initially)
+    shippingPolicyMode: 'legacy_block', // Explicit toggle: 'legacy_block' | 'saree_tier'
+    defaultRate: 100,
+    freeDeliveryThreshold: 0,
+    jewelsFreeDeliveryThreshold: 5000,
+    drapesFreeDeliveryThreshold: 10000,
+    sareeTierConfig: INITIAL_SAREE_TIER_CONFIG,
     sareeQuantityDelivery: {
         isEnabled: false,
         blockSize: 5,
         chargePerBlock: 50
     },
-    // Narayani Gallery Quantity-based Delivery (independent, disabled initially)
     jewelsQuantityDelivery: {
         isEnabled: false,
         blockSize: 3,
